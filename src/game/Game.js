@@ -1,0 +1,1114 @@
+import * as THREE from 'three'
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
+
+import {
+  AU, SUN_RADIUS, TIME_SCALE, TAU, clamp, lerp, KM_PER_AU,
+  PHANTOM_START_DIST, PHANTOM_MIN_DIST, PHANTOM_TOUCH_DIST, BEACON_DIST,
+  CRUISE_MAX_SPEED, LY, GALAXY_RADIUS,
+  WARP_CHARGE_TIME, WARP_TRANSIT, WARP_COOLDOWN, WARP_RANGE, WARP_FUEL_COST, WARP_ARRIVE, WARP_CONE
+} from './constants.js'
+import { Sun } from './Sun.js'
+import { SolarActivity } from './SolarActivity.js'
+import { SolarSystem } from './SolarSystem.js'
+import { Atmosphere } from './Atmosphere.js'
+import { Ship } from './Ship.js'
+import { RelayStation, STATION_DISTANCE } from './RelayStation.js'
+import { createStarfield } from './Starfield.js'
+import { Galaxy } from './Galaxy.js'
+import { WarpFX } from './WarpFX.js'
+import { Skirmish } from './Skirmish.js'
+import { Mission } from './Mission.js'
+import { AudioFX } from './AudioFX.js'
+import { UNITS_PER_KM } from './constants.js'
+import { worldToLy } from './sky.js'
+
+const KM_PER_UNIT = 1 / UNITS_PER_KM          // 每世界单位对应的公里数
+const KM_PER_UNIT_GAME = KM_PER_UNIT / TIME_SCALE // 时间加速后的等效公里/秒
+const ROLL_AXIS = new THREE.Vector3(0, 0, 1)  // 机身横滚轴（机头朝 -Z）
+
+export class Game {
+  constructor (canvas, state, hooks) {
+    this.canvas = canvas
+    this.state = state
+    this.hooks = hooks || {}
+    this.paused = false
+    this.running = false
+    this.elapsed = 0
+    this.days = 0
+    this.shakeAmt = 0
+    this.locked = false
+    this.waypoints = []
+    this.wpId = 0
+    this.alertId = 0
+    this.nextMapUpdate = 0
+    this.mapMode = 'local'
+    this.warp = {
+      phase: 'idle',   // idle | charge | transit
+      charge: 0,
+      t: 0,
+      cooldown: 0,
+      target: null,
+      teleported: false,
+      needsRelease: false
+    }
+
+    this.setupRenderer()
+    this.setupScene()
+    this.setupInput()
+    this.setupPost()
+
+    this.audio = new AudioFX()
+    this.resetShip()
+    this.mission = new Mission(this)
+
+    this.clock = new THREE.Clock()
+  }
+
+  // ── 渲染 ──────────────────────────────────────────────────────────────
+  setupRenderer () {
+    this.renderer = new THREE.WebGLRenderer({
+      canvas: this.canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+      alpha: false
+    })
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75))
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.05
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    this.resize()
+    window.addEventListener('resize', this.resize)
+  }
+
+  resize = () => {
+    const w = window.innerWidth
+    const h = window.innerHeight
+    this.renderer.setSize(w, h, false)
+    if (this.camera) {
+      this.camera.aspect = w / h
+      this.camera.updateProjectionMatrix()
+    }
+    if (this.composer) this.composer.setSize(w, h)
+  }
+
+  setupScene () {
+    this.scene = new THREE.Scene()
+    this.scene.background = new THREE.Color(0x01020a)
+
+    this.camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.1, 120000)
+    this.camera.position.set(0, 40, 200)
+
+    // 微弱环境光，保证暗面细节可读
+    this.scene.add(new THREE.AmbientLight(0x33506b, 0.85))
+    const fill = new THREE.DirectionalLight(0x8fb6d0, 0.4)
+    fill.position.set(1, 0.6, 0.4)
+    this.scene.add(fill)
+
+    // 随摄影机移动的补光，避免飞船在背光面完全看不见
+    this.fillLight = new THREE.DirectionalLight(0xa8cbe4, 1.25)
+    this.scene.add(this.fillLight)
+    this.scene.add(this.fillLight.target)
+
+    this.starfield = createStarfield(this.scene)
+    this.galaxy = new Galaxy(this.scene)
+
+    this.sun = new Sun(this.scene)
+    this.solarSystem = new SolarSystem(this.scene)
+    this.atmosphere = new Atmosphere(this.scene, this.camera)
+
+    this.activity = new SolarActivity(this.scene, this.sun, {
+      onFlare: (f) => {
+        const d = f.pos.distanceTo(this.ship ? this.ship.position : new THREE.Vector3())
+        this.state.lastFlare = { cls: f.cls, power: f.power, distAU: d / AU }
+        if (d < 320) {
+          this.flash(Math.min(1, f.power * 0.75))
+          this.shake(0.4 + f.power * 0.5, 1.2)
+        }
+        this.audio.blip(220 * (1 + f.power), 0.5, 'sine', 0.05)
+      },
+      onCME: (c) => {
+        this.state.cmeActive = true
+      }
+    })
+
+    this.ship = new Ship(this.scene)
+    this.warpFX = new WarpFX(this.scene)
+    this.skirmish = new Skirmish(this.scene, {
+      onFire: (pos) => {
+        if (pos.distanceTo(this.ship.position) < 2200) this.audio.blip(320 + Math.random() * 260, 0.05, 'square', 0.022)
+      },
+      onKill: (pos) => {
+        const d = pos.distanceTo(this.ship.position)
+        if (d < 4200) {
+          this.audio.blip(86, 0.5, 'sine', 0.05)
+          this.shake(d < 900 ? 0.5 : 0.12, 0.7)
+        }
+        this.state.skirmishKills = this.skirmish.kills
+      }
+    })
+    this.skirmishTimer = 26 + Math.random() * 26
+
+    const az = 0.55
+    this.stationPos = new THREE.Vector3(
+      Math.cos(az) * BEACON_DIST, 60, Math.sin(az) * BEACON_DIST
+    )
+    this.station = new RelayStation(this.scene, this.stationPos)
+
+    this.state.stationPos = { x: this.stationPos.x, y: this.stationPos.y, z: this.stationPos.z }
+  }
+
+  setupPost () {
+    this.composer = new EffectComposer(this.renderer)
+    this.composer.addPass(new RenderPass(this.scene, this.camera))
+    this.bloom = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight), 0.72, 0.55, 0.86
+    )
+    this.composer.addPass(this.bloom)
+    this.composer.addPass(new OutputPass())
+  }
+
+  setupInput () {
+    this.keys = new Set()
+    this.look = { yaw: 0, pitch: 0 }        // 平滑后的转向指令
+    this.rollPulse = 0                       // Q/E 单次横滚脉冲（旧字段，保留兼容）
+    this.rollBurst = 0                       // Q/E 待执行的定角横滚（弧度）
+    this.pointer = { dx: 0, dy: 0, x: 0, y: 0, inside: false, down: false, dragged: 0, lastX: 0, lastY: 0 }
+    this.mouseMode = 'hover'                // hover | lock | drag
+    this.lockFailed = false
+
+    this.onKeyDown = (e) => {
+      if (e.code === 'Escape') {
+        this.hooks.onPause && this.hooks.onPause()
+        return
+      }
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab'].includes(e.code)) e.preventDefault()
+      if (e.code === 'Tab') {
+        e.preventDefault()
+        this.toggleCamera()
+        return
+      }
+      if (e.code === 'KeyF' && !e.repeat) {
+        this.ship.assist = !this.ship.assist
+        this.audio.blip(this.ship.assist ? 660 : 330, 0.08, 'sine', 0.1)
+        this.alert(this.ship.assist ? '姿态辅助：开' : '姿态辅助：关 — 牛顿模式', 'info')
+      }
+      if (e.code === 'KeyC' && !e.repeat) this.toggleCruise()
+      if (e.code === 'KeyM' && !e.repeat) this.toggleMap()
+      // Q/E：按下瞬间排一次定角横滚（约 13°，与姿态辅助/陀螺故障状态无关），
+      // 按住才是慢速连续横滚。定角部分由 rollBurst 在几十毫秒内平滑转完。
+      if (e.code === 'KeyQ' && !e.repeat) this.rollBurst = clamp(this.rollBurst - 0.23, -0.7, 0.7)
+      if (e.code === 'KeyE' && !e.repeat) this.rollBurst = clamp(this.rollBurst + 0.23, -0.7, 0.7)
+      this.keys.add(e.code)
+    }
+    this.onKeyUp = (e) => this.keys.delete(e.code)
+
+    // 指针增量：锁定时浏览器给 movementX/Y；未锁定时用上一次 client 坐标做差兜底
+    const delta = (e) => {
+      const mx = typeof e.movementX === 'number' ? e.movementX : e.clientX - this.pointer.lastX
+      const my = typeof e.movementY === 'number' ? e.movementY : e.clientY - this.pointer.lastY
+      return [mx, my]
+    }
+
+    this.onMouseMove = (e) => {
+      if (this.paused) return
+      const [mx, my] = delta(e)
+      this.pointer.lastX = e.clientX
+      this.pointer.lastY = e.clientY
+      this.pointer.inside = true
+      this.pointer.x = (e.clientX / window.innerWidth) * 2 - 1
+      this.pointer.y = (e.clientY / window.innerHeight) * 2 - 1
+      // 1) 指针锁定：FPS 式，直接吃增量
+      if (this.locked) {
+        this.pointer.dx += mx
+        this.pointer.dy += my
+        this.mouseMode = 'lock'
+      // 2) 按住左键拖动：锁定被浏览器拒绝时的兜底
+      } else if (this.pointer.down) {
+        this.pointer.dx += mx
+        this.pointer.dy += my
+        this.pointer.dragged += Math.abs(mx) + Math.abs(my)
+        if (this.pointer.dragged > 5) this.mouseMode = 'drag'
+      }
+      // 3) 悬停：不按也生效，鼠标偏离屏幕中心多远就转多快
+    }
+
+    this.requestLock = () => {
+      if (this.locked) return
+      const c = this.canvas
+      if (!c.requestPointerLock) { this.lockFailed = true; return }
+      try {
+        const p = c.requestPointerLock({ unadjustedMovement: true })
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {
+            try {
+              const q = c.requestPointerLock()
+              if (q && typeof q.catch === 'function') q.catch(() => { this.lockFailed = true })
+            } catch (err) { this.lockFailed = true }
+          })
+          return
+        }
+      } catch (err) {
+        try { c.requestPointerLock() } catch (e2) { this.lockFailed = true }
+      }
+    }
+
+    this.onMouseDown = (e) => {
+      if (this.paused || e.button !== 0) return
+      this.pointer.down = true
+      this.pointer.dragged = 0
+      this.requestLock()
+    }
+    this.onMouseUp = () => { this.pointer.down = false }
+    this.onMouseLeave = () => { this.pointer.inside = false }
+    this.onLockError = () => {
+      this.lockFailed = true
+      this.mouseMode = 'drag'
+      this.alert('指针锁定不可用 — 拖动画面转向（松开后鼠标悬停也能转）', 'warn')
+    }
+    this.onBlur = () => {
+      this.keys.clear()
+      this.pointer.down = false
+      this.look.yaw = 0
+      this.look.pitch = 0
+      this.rollPulse = 0
+      this.rollBurst = 0
+    }
+
+    this.onPointerLock = () => {
+      this.locked = document.pointerLockElement === this.canvas
+      this.state.locked = this.locked
+      if (this.locked) {
+        this.mouseMode = 'lock'
+        this.lockFailed = false
+      } else {
+        this.mouseMode = 'hover'
+      }
+      this.state.mouseMode = this.mouseMode
+    }
+
+    window.addEventListener('keydown', this.onKeyDown)
+    window.addEventListener('keyup', this.onKeyUp)
+    window.addEventListener('mousemove', this.onMouseMove)
+    window.addEventListener('mouseup', this.onMouseUp)
+    window.addEventListener('blur', this.onBlur)
+    window.addEventListener('pointerlockchange', this.onPointerLock)
+    document.addEventListener('pointerlockerror', this.onLockError)
+    this.canvas.addEventListener('mousedown', this.onMouseDown)
+    this.canvas.addEventListener('mouseleave', this.onMouseLeave)
+  }
+
+  toggleCamera () {
+    this.camMode = this.camMode === 'cockpit' ? 'chase' : 'cockpit'
+    this.state.camMode = this.camMode
+    this.audio.blip(500, 0.06, 'sine', 0.08)
+  }
+
+  toggleCruise () {
+    const s = this.ship
+    if (!s.cruise && s.fuel < 4) {
+      this.alert('推进剂不足 — 无法进入巡航', 'warn')
+      return
+    }
+    s.cruise = !s.cruise
+    if (s.cruise) s.throttle = Math.max(s.throttle, 0.7)
+    this.state.cruise = s.cruise
+    this.audio.blip(s.cruise ? 880 : 420, 0.12, 'sine', 0.09)
+    this.alert(s.cruise ? '巡航推进已接通 — 极速 2600 单位/秒' : '巡航推进关闭 — 惯性滑行', 'info')
+  }
+
+  toggleMap () {
+    this.mapMode = this.mapMode === 'local' ? 'galaxy' : 'local'
+    this.state.mapMode = this.mapMode
+    this.nextMapUpdate = 0
+    this.audio.blip(this.mapMode === 'galaxy' ? 620 : 400, 0.06, 'sine', 0.06)
+  }
+
+  // ── 大气突入 ──────────────────────────────────────────────────────────
+  updateAtmosphere (dt, warping) {
+    const a = this.atmosphere
+    if (!a) return
+    if (warping) { a.reset(); return }
+
+    const s = this.ship
+    const e = a.update(dt, s, this.solarSystem.bodies)
+    this.state.entry = {
+      on: e.on, q: e.q, alt: e.alt, depth: e.depth, name: e.name || ''
+    }
+    if (!e.on) return
+
+    // 阻力：越深越狠，直接把巡航速度啃掉（这是"突入"真正的代价）
+    const dragK = Math.min(1, (e.drag || 0) * 1.1)
+    s.velocity.multiplyScalar(Math.max(0, 1 - dt * 1.15 * dragK))
+
+    // 气动加热：比常规散热快一个量级，只在层内有效
+    s.heat = Math.min(100, s.heat + e.q * 52 * dt)
+
+    // 深层突入：结构应力；不掉结局，只把船压到 12 点结构下限
+    if (e.depth > 0.7 && e.q > 0.3) {
+      const burn = e.q * (e.depth - 0.7) * 30 * dt
+      if (s.hull > 12) s.hull = Math.max(12, s.hull - burn)
+      this.shakeAmt = Math.max(this.shakeAmt, e.q * 0.5)
+    } else {
+      this.shakeAmt = Math.max(this.shakeAmt, e.q * 0.2)
+    }
+
+    if (e.q > 0.2) this.mission.onAtmoEntry(e.name, e.id)
+  }
+
+  // ── 第三方空战 ────────────────────────────────────────────────────────
+  updateSkirmish (dt) {
+    const transit = this.warp.phase === 'transit'
+    this.skirmishTimer -= dt
+    if (!transit) this.skirmish.update(dt, this.ship.position, this.ship.velocity.length())
+    if (!this.skirmish.active && !transit && this.skirmishTimer <= 0) this.spawnSkirmish()
+  }
+
+  spawnSkirmish (dist) {
+    const d = dist || (2400 + Math.random() * 2200)
+    const dir = new THREE.Vector3(
+      Math.random() * 2 - 1,
+      (Math.random() - 0.5) * 0.7,
+      Math.random() * 2 - 1
+    )
+    if (dir.lengthSq() < 0.01) dir.set(0, 0, 1)
+    dir.normalize()
+    if (dir.dot(this.ship.forward()) < -0.15) dir.negate()   // 尽量落在前半球，找得到
+
+    const center = this.ship.position.clone().addScaledVector(dir, d)
+    this.skirmish.spawn(center, Math.random() < 0.45 ? 3 : 2)
+    this.skirmishTimer = 70 + Math.random() * 70
+    this.state.skirmishKills = 0
+    this.alert(`长程扫描：${(d / AU).toFixed(1)} AU 外检测到第三方交火 — 两派不明战机`, 'warn')
+    this.audio.blip(150, 0.7, 'sawtooth', 0.045)
+  }
+
+  resetShip () {
+    // 深空漂流起点：远离一切天体，船在缓慢自旋中醒来
+    const az = 2.42
+    const r = 2.15 * AU
+    const pos = new THREE.Vector3(Math.cos(az) * r, 34, Math.sin(az) * r)
+    this.ship.reset(pos)
+
+    this.ship.root.quaternion.setFromEuler(new THREE.Euler(0.34, 2.05, 0.62))
+    this.ship.angularVelocity.set(0.13, 0.05, 0.15)
+    this.ship.gyroFault = true
+    this.ship.velocity.set(4.2, -1.1, 5.6)   // 缓慢惯性滑行，不再朝任何天体坠落
+    this.rollBurst = 0
+
+    this.camMode = 'chase'
+    this.state.camMode = 'chase'
+    this.camPos = pos.clone().add(new THREE.Vector3(0, 7, 26))
+
+    // 幻象：太阳在星图上消失了，但它出现在飞船侧后方，并会一路跟着
+    this.phantom = {
+      dist: PHANTOM_START_DIST,
+      targetDist: PHANTOM_START_DIST,
+      az: az + 0.62,
+      el: 0.14,
+      intensity: 0.4,
+      targetIntensity: 0.4,
+      pulse: 1
+    }
+    this.placePhantom()
+
+    // 漫游状态复位
+    this.ship.cruise = false
+    this.state.cruise = false
+    if (this.warp) {
+      this.warp.phase = 'idle'
+      this.warp.charge = 0
+      this.warp.t = 0
+      this.warp.cooldown = 0
+      this.warp.target = null
+      this.warp.teleported = false
+      this.warp.needsRelease = false
+    }
+    if (this.galaxy) {
+      this.galaxy.visited.clear()
+      this.state.visited = 0
+    }
+    this.state.jumps = 0
+    if (this.skirmish) this.skirmish.clear()
+    this.skirmishTimer = 26 + Math.random() * 26
+    this.state.skirmishKills = 0
+  }
+
+  placePhantom () {
+    const p = this.phantom
+    if (!p) return
+    const dir = new THREE.Vector3(
+      Math.cos(p.az) * Math.cos(p.el),
+      Math.sin(p.el),
+      Math.sin(p.az) * Math.cos(p.el)
+    )
+    this.sun.group.position.copy(this.ship.position).addScaledVector(dir, p.dist)
+    // 视觉尺寸：距离越远整体越大，屏幕上的角径保持"舷窗外一颗太阳"的量级；
+    // 它越靠近，看上去越大 —— 但玩家自己怎么飞，它的大小都不会变（无视差）。
+    const scale = Math.pow(p.dist / PHANTOM_START_DIST, 0.7) * 16
+    this.sun.setVisualScale(clamp(scale, 1.2, 40))
+  }
+
+  setPhantomTarget (dist, intensity) {
+    if (!this.phantom) return
+    // 幻象默认与船保持距离，但当玩家主动朝它飞时，它会"让开"——所以下限放到了可触及范围
+    if (dist !== undefined && dist !== null) this.phantom.targetDist = Math.max(PHANTOM_TOUCH_DIST * 0.5, dist)
+    if (intensity !== undefined && intensity !== null) this.phantom.targetIntensity = clamp(intensity, 0, 1)
+  }
+
+  updatePhantom (dt) {
+    const p = this.phantom
+    if (!p) return
+    // 幻象缓慢绕着船漂移、缓慢逼近 —— 它不是在物理上存在，是在"跟着你"
+    p.az += dt * 0.014
+    p.dist = lerp(p.dist, p.targetDist, 1 - Math.exp(-dt * 0.5))
+    p.intensity = lerp(p.intensity, p.targetIntensity, 1 - Math.exp(-dt * 0.35))
+    const flick = 0.86 + 0.14 * Math.sin(this.elapsed * 2.1) + 0.05 * Math.sin(this.elapsed * 7.7)
+    p.pulse = clamp(flick, 0.55, 1.15)
+    this.placePhantom()
+    this.sun.setPhantom(p.intensity, p.pulse)
+  }
+
+  // ── 跃迁 ──────────────────────────────────────────────────────────────
+  // 返回 true 表示这次抵达是新恒星（调用方据此合并提示）
+  checkStarArrival (near, fromJump = false) {
+    if (!near || !near.star || near.dist > 2600) return false
+    if (this.galaxy.visited.has(near.star.id)) return false
+    this.galaxy.visited.add(near.star.id)
+    this.state.visited = this.galaxy.visited.size
+    this.audio.confirm()
+    const tag = fromJump ? '跃迁抵达' : '抵达'
+    this.alert(`${tag} ${near.star.name} — 已探访 ${this.galaxy.visited.size}/${this.galaxy.stars.length} 颗恒星`, 'info')
+    if (this.mission && this.mission.onStarVisit) this.mission.onStarVisit(near.star)
+    return true
+  }
+
+  pickWarpTarget () {
+    const s = this.ship
+    const fwd = s.forward()
+    let best = null
+    let bestDot = WARP_CONE
+    for (const st of this.galaxy.stars) {
+      const to = st.pos.clone().sub(s.position)
+      const d = to.length()
+      if (d < WARP_ARRIVE * 1.2) continue
+      const dot = to.normalize().dot(fwd)
+      if (dot > bestDot) { bestDot = dot; best = st }
+    }
+    return best
+  }
+
+  updateWarp (dt) {
+    const w = this.warp
+    if (!w) return
+    if (w.cooldown > 0) w.cooldown = Math.max(0, w.cooldown - dt)
+
+    const holding = this.keys.has('Space')
+    if (!holding) w.needsRelease = false
+    const canWarp = !this.state.finished && this.ship.fuel >= WARP_FUEL_COST
+
+    if (w.phase === 'idle') {
+      w.charge = Math.max(0, w.charge - dt * 2.4)
+      w.target = holding ? this.pickWarpTarget() : null
+      if (holding && canWarp && !w.needsRelease && w.cooldown <= 0) {
+        w.phase = 'charge'
+        w.charge = 0
+        this.audio.blip(160, 0.35, 'sine', 0.06)
+      }
+      return
+    }
+
+    if (w.phase === 'charge') {
+      if (!holding || !canWarp) {
+        w.phase = 'idle'
+        w.charge = 0
+        this.audio.blip(120, 0.18, 'sine', 0.05)
+        return
+      }
+      w.charge = Math.min(1, w.charge + dt / WARP_CHARGE_TIME)
+      w.target = this.pickWarpTarget()
+      // 充能时船身轻微震动
+      this.shakeAmt = Math.max(this.shakeAmt, w.charge * 0.22)
+      if (w.charge >= 1) {
+        w.phase = 'transit'
+        w.t = 0
+        w.teleported = false
+        this.audio.boom(0.45)
+      }
+      return
+    }
+
+    if (w.phase === 'transit') {
+      w.t += dt
+      const p = clamp(w.t / WARP_TRANSIT, 0, 1)
+      this.ship.velocity.set(0, 0, 0)
+      this.ship.angularVelocity.multiplyScalar(0.9)
+      if (!w.teleported && p >= 0.46) {
+        w.teleported = true
+        this.executeJump()
+      }
+      if (p >= 1) {
+        w.phase = 'idle'
+        w.charge = 0
+        w.cooldown = WARP_COOLDOWN
+        w.needsRelease = true
+      }
+    }
+  }
+
+  executeJump () {
+    const s = this.ship
+    const w = this.warp
+    const fwd = s.forward()
+    const target = w.target
+    const delta = new THREE.Vector3()
+
+    if (target) {
+      const to = target.pos.clone().sub(s.position)
+      const dist = to.length()
+      if (dist > WARP_ARRIVE * 1.5) {
+        const travel = Math.min(dist - WARP_ARRIVE, WARP_RANGE * 3.2)
+        delta.copy(to.normalize()).multiplyScalar(travel)
+      } else {
+        delta.copy(fwd).multiplyScalar(WARP_RANGE)
+      }
+    } else {
+      delta.copy(fwd).multiplyScalar(WARP_RANGE)
+    }
+
+    s.position.add(delta)
+    // 不让跃迁把船扔出银河盘（远景星场会消失）
+    const maxR = GALAXY_RADIUS * 1.08
+    if (s.position.length() > maxR) s.position.setLength(maxR)
+    s.velocity.copy(fwd).multiplyScalar(s.cruise ? 1300 : 160)
+    s.fuel = Math.max(0, s.fuel - WARP_FUEL_COST)
+
+    this.state.flash = 1
+    this.state.jumps = (this.state.jumps || 0) + 1
+    this.shake(1.1, 1.5)
+    this.audio.boom(0.9)
+
+    // 幻象跟着船走；剧情锚点跟着走，保证故事线仍然可达
+    this.placePhantom()
+    if (this.mission && this.mission.onWarp) this.mission.onWarp(delta)
+
+    this.state.lastJump = {
+      dist: delta.length() / LY,
+      target: target ? target.name : '自由跃迁'
+    }
+
+    // 落地就在某颗恒星旁边时，只发一条"跃迁抵达"，不再叠一条"跃迁完成"
+    const arrived = this.checkStarArrival(this.galaxy.nearest(s.position), true)
+    if (!arrived) {
+      if (target) {
+        const rest = target.pos.distanceTo(s.position) / LY
+        this.alert(`跃迁完成 · ${target.name} 距 ${rest.toFixed(2)} 光年`, 'info')
+      } else {
+        this.alert(`自由跃迁 ${(WARP_RANGE / LY).toFixed(2)} 光年 — 星图重新定位`, 'info')
+      }
+    }
+
+    // 偶尔直接跳进一场交火现场
+    if (Math.random() < 0.35) this.spawnSkirmish(1800 + Math.random() * 2200)
+  }
+
+  // ── 生命周期 ──────────────────────────────────────────────────────────
+  start () {
+    if (this.running) return
+    this.running = true
+    this.paused = false
+    this.audio.init()
+    this.audio.resume()
+    this.clock.start()
+    this.loop()
+  }
+
+  pause () {
+    this.paused = true
+    if (document.pointerLockElement) document.exitPointerLock()
+    this.audio.setThrust(0, false)
+  }
+
+  resume () {
+    this.paused = false
+    this.clock.getDelta()
+    this.audio.resume()
+  }
+
+  restart () {
+    for (const w of [...this.waypoints]) this.removeWaypoint(w)
+    this.resetShip()
+    this.mission.reset()
+    this.days = 0
+    this.elapsed = 0
+    this.shakeAmt = 0
+    this.state.hull = 100
+    this.state.heat = 34
+    this.state.radiation = 0
+    this.state.alerts = []
+    this.state.flash = 0
+    this.state.dead = false
+    if (this.atmosphere) this.atmosphere.reset()
+    this.state.finished = false
+    this.state.result = ''
+    this.state.cmeActive = false
+    this.paused = false
+    this.clock.getDelta()
+    this.audio.confirm()
+  }
+
+  dispose () {
+    this.running = false
+    cancelAnimationFrame(this.raf)
+    window.removeEventListener('resize', this.resize)
+    window.removeEventListener('keydown', this.onKeyDown)
+    window.removeEventListener('keyup', this.onKeyUp)
+    window.removeEventListener('mousemove', this.onMouseMove)
+    window.removeEventListener('mouseup', this.onMouseUp)
+    window.removeEventListener('blur', this.onBlur)
+    window.removeEventListener('pointerlockchange', this.onPointerLock)
+    document.removeEventListener('pointerlockerror', this.onLockError)
+    this.canvas.removeEventListener('mousedown', this.onMouseDown)
+    this.canvas.removeEventListener('mouseleave', this.onMouseLeave)
+    this.audio.dispose()
+    this.renderer.dispose()
+  }
+
+  // ── 对外接口（供 Mission / UI 调用）────────────────────────────────────
+  say (speaker, text) {
+    this.state.dialogueSeq++
+    this.hooks.onDialogue && this.hooks.onDialogue(speaker, text, this.state.dialogueSeq)
+    this.audio.blip(720, 0.05, 'sine', 0.06)
+    this.state.log.push({ speaker, text, t: this.elapsed })
+    if (this.state.log.length > 60) this.state.log.shift()
+  }
+
+  setObjective (text, sub = '') {
+    this.state.objective = text
+    this.state.objectiveSub = sub
+  }
+
+  setProgress (n, total) {
+    this.state.progress = { n, total }
+  }
+
+  alert (text, level = 'info') {
+    const last = this.state.alerts[this.state.alerts.length - 1]
+    if (last && last.text === text && last.ttl > 2.6) return
+    const id = ++this.alertId
+    this.state.alerts.push({ id, text, level, ttl: 4.2 })
+    if (this.state.alerts.length > 4) this.state.alerts.shift()
+    if (level === 'danger') this.audio.alarm()
+  }
+
+  flash (v) {
+    this.state.flash = Math.max(this.state.flash, v)
+  }
+
+  shake (amt, dur = 1) {
+    this.shakeAmt = Math.max(this.shakeAmt, amt)
+    this.shakeDur = dur
+  }
+
+  finish (type) {
+    if (this.state.finished) return
+    this.state.finished = true
+    this.state.result = type
+    if (document.pointerLockElement) document.exitPointerLock()
+    this.audio.setThrust(0, false)
+    this.audio.setRoar(0.1)
+    this.hooks.onFinish && this.hooks.onFinish(type)
+  }
+
+  addWaypoint (pos, label, color = 0x5ce0ff) {
+    const group = new THREE.Group()
+    group.position.copy(pos)
+
+    const ringMat = new THREE.MeshBasicMaterial({
+      color, transparent: true, opacity: 0.85,
+      blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false
+    })
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(15, 0.5, 8, 64), ringMat)
+    group.add(ring)
+    const ring2 = new THREE.Mesh(new THREE.TorusGeometry(15, 0.16, 8, 64), ringMat.clone())
+    ring2.material.opacity = 0.45
+    ring2.rotation.x = Math.PI / 2
+    group.add(ring2)
+
+    const core = new THREE.Mesh(new THREE.SphereGeometry(1.6, 16, 12), ringMat.clone())
+    group.add(core)
+
+    // 光晕
+    const c = document.createElement('canvas')
+    c.width = c.height = 128
+    const ctx = c.getContext('2d')
+    const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64)
+    g.addColorStop(0, 'rgba(160,240,255,0.85)')
+    g.addColorStop(0.35, 'rgba(60,190,255,0.25)')
+    g.addColorStop(1, 'rgba(30,120,220,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(0, 0, 128, 128)
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: new THREE.CanvasTexture(c), transparent: true,
+      blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.9
+    }))
+    sprite.scale.setScalar(52)
+    group.add(sprite)
+
+    this.scene.add(group)
+    const wp = { id: ++this.wpId, group, label, color, ring, ring2, core }
+    this.waypoints.push(wp)
+    return wp
+  }
+
+  removeWaypoint (wp) {
+    if (!wp) return
+    const i = this.waypoints.indexOf(wp)
+    if (i >= 0) this.waypoints.splice(i, 1)
+    this.scene.remove(wp.group)
+    wp.group.traverse(o => {
+      if (o.geometry) o.geometry.dispose()
+      if (o.material) {
+        if (o.material.map) o.material.map.dispose()
+        o.material.dispose()
+      }
+    })
+  }
+
+  // ── 主循环 ────────────────────────────────────────────────────────────
+  loop = () => {
+    if (!this.running) return
+    this.raf = requestAnimationFrame(this.loop)
+    const dt = Math.min(this.clock.getDelta(), 0.05)
+    if (this.paused) {
+      this.composer.render()
+      return
+    }
+    this.update(dt)
+    this.composer.render()
+  }
+
+  update (dt) {
+    this.elapsed += dt
+    this.days += (dt * TIME_SCALE) / 86400
+    const s = this.ship
+
+    // 输入 → 操纵量
+    const k = this.keys
+    let pitch = 0, yaw = 0, roll = 0
+    // 约定：pitch>0 抬头，yaw>0 左转，roll>0 右滚（与 Ship 的局部角速度轴一致）
+    if (k.has('ArrowUp')) pitch += 1
+    if (k.has('ArrowDown')) pitch -= 1
+    if (k.has('ArrowLeft')) yaw += 1
+    if (k.has('ArrowRight')) yaw -= 1
+
+    // 鼠标 → 转向指令（三路输入统一成一条指令，再平滑）
+    // 每帧以 document 为准校正一次锁定态：某些浏览器（内嵌 webview / 无头环境）
+    // 的 pointerlockchange 会漏发或早于 pointerLockElement 更新，只靠事件会卡死输入
+    const lockedNow = document.pointerLockElement === this.canvas
+    if (lockedNow !== this.locked) {
+      this.locked = lockedNow
+      this.state.locked = lockedNow
+      if (lockedNow) { this.mouseMode = 'lock'; this.lockFailed = false } else if (this.mouseMode === 'lock') this.mouseMode = 'hover'
+    }
+    const dragging = this.pointer.down && this.pointer.dragged > 5
+
+    let cmdYaw = 0
+    let cmdPitch = 0
+    if (this.locked || dragging) {
+      // 指针锁定 / 拖动：增量映射成角速度，甩得快转得快，停手就停
+      // 取负号：鼠标右移 = 机头右转（+X 方向），鼠标上移 = 抬头
+      cmdYaw = clamp(-this.pointer.dx * 0.022, -1, 1)
+      cmdPitch = clamp(-this.pointer.dy * 0.022, -1, 1)
+      this.pointer.dx = 0
+      this.pointer.dy = 0
+    } else if (this.pointer.inside) {
+      // 悬停兜底：鼠标偏离屏幕中心多少，就按多大角速度转（中心 14% 死区）
+      const dz = 0.14
+      const ex = Math.sign(this.pointer.x) * Math.max(0, (Math.abs(this.pointer.x) - dz) / (1 - dz))
+      const ey = Math.sign(this.pointer.y) * Math.max(0, (Math.abs(this.pointer.y) - dz) / (1 - dz))
+      cmdYaw = -ex
+      cmdPitch = -ey
+    }
+    const lk = 1 - Math.exp(-dt * 22)
+    this.look.yaw += (cmdYaw - this.look.yaw) * lk
+    this.look.pitch += (cmdPitch - this.look.pitch) * lk
+    yaw += this.look.yaw * 1.15
+    pitch += this.look.pitch * 1.15
+    pitch = clamp(pitch, -1, 1)
+    yaw = clamp(yaw, -1, 1)
+
+    // Q/E 横滚：轻点 = 一次约 13° 的定角横滚（rollBurst，下方平滑执行）；
+    // 按住 = 慢速连续横滚 ≈17°/s。原来按住就是满舵 88°/s，轻点就甩过头。
+    roll = (k.has('KeyE') ? 0.20 : 0) - (k.has('KeyQ') ? 0.20 : 0)
+    roll = clamp(roll, -1, 1)
+
+    if (k.has('KeyW')) s.throttle = Math.min(1, s.throttle + dt * 0.7)
+    if (k.has('KeyS')) s.throttle = Math.max(0, s.throttle - dt * 1.0)
+    s.boosting = k.has('ShiftLeft') || k.has('ShiftRight')
+    const brake = k.has('KeyX')
+
+    // 跃迁状态机（在飞船物理之前，方便在穿越时冻结运动）
+    this.updateWarp(dt)
+    const warping = this.warp.phase === 'transit'
+
+    const exposure = 0
+    if (!warping) {
+      s.update(dt, { pitch, yaw, roll, brake }, { cme: exposure, phantom: this.phantom.intensity })
+      // Q/E 定角横滚：在本地 Z 轴上平滑转完剩余角度（与 assist/陀螺状态解耦）
+      if (Math.abs(this.rollBurst) > 1e-4) {
+        const step = this.rollBurst * (1 - Math.exp(-dt * 7))
+        this.rollBurst -= step
+        if (Math.abs(this.rollBurst) < 2e-3) this.rollBurst = 0
+        s.root.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(ROLL_AXIS, step)).normalize()
+      }
+    } else {
+      s.velocity.set(0, 0, 0)
+      this.shakeAmt = Math.max(this.shakeAmt, 0.35)
+    }
+
+    // 大气突入：几何判定 + 热流/阻力/结构应力 + 激波与等离子特效
+    this.updateAtmosphere(dt, warping)
+
+    // 幻象：位置、强度、呼吸
+    this.updatePhantom(dt)
+
+    // 全局
+    this.sun.update(dt, this.elapsed)
+    this.solarSystem.update(this.days, dt)
+    this.activity.update(dt, this.elapsed)
+    this.station.update(dt, this.elapsed)
+    this.mission.update(dt)
+
+    // 第三方空战：随机遭遇
+    this.updateSkirmish(dt)
+
+    // 航点脉冲
+    for (const w of this.waypoints) {
+      const p = 1 + Math.sin(this.elapsed * 2.4) * 0.06
+      w.ring.scale.setScalar(p)
+      w.ring.rotation.z += dt * 0.8
+      w.ring2.rotation.z -= dt * 0.5
+      w.core.material.opacity = 0.6 + 0.4 * Math.sin(this.elapsed * 3.1)
+    }
+
+    // 视角
+    this.updateCamera(dt, exposure)
+
+    // 银河 / 高速拖尾
+    this.galaxy.update(dt, this.elapsed, s.position)
+    const warpK = this.warp.phase === 'transit'
+      ? Math.sin(Math.PI * clamp(this.warp.t / WARP_TRANSIT, 0, 1))
+      : 0
+    this.warpFX.update(dt, this.camera, s.velocity.length(), warpK)
+
+    // 恒星抵达记录：跃迁落地与巡航抵达共用一处，避免重复警报
+    const near = this.galaxy._nearest
+    this.checkStarArrival(near)
+
+    // 后处理与氛围
+    const ph = this.phantom
+    this.bloom.strength = 0.42 + ph.intensity * 0.34 + this.state.flash * 0.6
+    this.audio.setRoar(0.12 + ph.intensity * 0.42 + (1 - ph.dist / PHANTOM_START_DIST) * 0.22)
+    this.audio.setThrust(s.throttle, s.boosting)
+    this.state.flash = Math.max(0, this.state.flash - dt * 1.8)
+
+    // 警报计时
+    for (let i = this.state.alerts.length - 1; i >= 0; i--) {
+      const a = this.state.alerts[i]
+      a.ttl -= dt
+      if (a.ttl <= 0) this.state.alerts.splice(i, 1)
+    }
+
+    this.pushState(exposure)
+  }
+
+  updateCamera (dt, exposure) {
+    const s = this.ship
+    const q = s.root.quaternion
+
+    if (this.camMode === 'cockpit') {
+      // 驾驶舱视角：隐藏外部船体，避免机壳内表面糊住视野
+      s.root.visible = false
+      const off = new THREE.Vector3(0, 0.95, -1.1).applyQuaternion(q)
+      this.camera.position.copy(s.position).add(off)
+      this.camera.quaternion.slerp(new THREE.Quaternion().copy(q), 0.5)
+    } else {
+      s.root.visible = true
+      const off = new THREE.Vector3(0, 4.2, 19).applyQuaternion(q)
+      const target = s.position.clone().add(off)
+      if (!this.camPos) this.camPos = target.clone()
+      const k = 1 - Math.exp(-dt * (3.6 + s.velocity.length() * 0.02))
+      this.camPos.lerp(target, k)
+      // 巡航速度下不要落后：超过阈值直接贴合
+      if (this.camPos.distanceTo(target) > 90) this.camPos.copy(target)
+      this.camera.position.copy(this.camPos)
+
+      const look = s.position.clone().add(s.forward().multiplyScalar(9))
+      const m = new THREE.Matrix4().lookAt(this.camera.position, look, new THREE.Vector3(0, 1, 0))
+      const qt = new THREE.Quaternion().setFromRotationMatrix(m)
+      this.camera.quaternion.slerp(qt, 1 - Math.exp(-dt * 5.5))
+    }
+
+    // 抖动
+    this.shakeAmt *= Math.exp(-dt * 2.2)
+    const jitter = this.shakeAmt * 0.45 + exposure * 0.55 + Math.max(0, s.heat - 88) * 0.012
+    if (jitter > 0.001) {
+      this.camera.position.x += (Math.random() - 0.5) * jitter
+      this.camera.position.y += (Math.random() - 0.5) * jitter
+      this.camera.position.z += (Math.random() - 0.5) * jitter
+      this.camera.rotateZ((Math.random() - 0.5) * jitter * 0.02)
+    }
+    const cruiseK = s.cruise ? clamp(s.velocity.length() / CRUISE_MAX_SPEED, 0, 1) * 8 : 0
+    const warpPush = this.warp.phase === 'transit'
+      ? Math.sin(Math.PI * clamp(this.warp.t / WARP_TRANSIT, 0, 1)) * 34
+      : this.warp.charge * 3
+    this.camera.fov = 58 + cruiseK + warpPush + (s.boosting ? 5 : 0) * (s.throttle > 0.05 ? 1 : 0)
+    this.camera.updateProjectionMatrix()
+
+    // 背景星场跟随（避免跃迁后星空"偏心"）；银河系本身保留真实视差
+    if (this.starfield) this.starfield.position.copy(s.position)
+
+    // 补光跟随摄影机
+    this.fillLight.position.copy(this.camera.position)
+    this.fillLight.target.position.copy(s.position)
+  }
+
+  pushState (exposure) {
+    const s = this.ship
+    const st = this.state
+    st.hull = s.hull
+    st.heat = s.heat
+    st.fuel = s.fuel
+    st.radiation = s.radiation
+    st.speed = s.velocity.length()
+    st.speedKms = st.speed * KM_PER_UNIT_GAME
+    st.throttle = s.throttle
+    st.assist = s.assist
+    st.boosting = s.boosting
+    st.angularSpeed = s.angularSpeed
+    st.distAU = s.position.distanceTo(this.sun.group.position) / AU
+    st.phantom = this.phantom ? this.phantom.intensity : 0
+    st.phantomDist = this.phantom ? this.phantom.dist / AU : 0
+    st.cme = exposure
+    st.cruise = s.cruise
+    st.jumps = this.state.jumps || 0
+    st.visited = this.galaxy.visited.size
+    st.totalStars = this.galaxy.stars.length
+    st.mapMode = this.mapMode
+    st.mouseMode = this.mouseMode
+    st.lockFailed = this.lockFailed
+
+    const near = this.galaxy._nearest || this.galaxy.nearest(s.position)
+    st.nearestStar = near.star
+      ? {
+          name: near.star.name,
+          ly: worldToLy(near.dist),          // 真实光年（压缩标尺的逆运算）
+          realLy: near.star.ly,              // 该星距太阳的真实距离
+          hip: near.star.hip,
+          color: '#' + new THREE.Color(near.star.color).getHexString()
+        }
+      : null
+
+    const wState = this.warp
+    st.warp = {
+      phase: wState.phase,
+      charge: wState.charge,
+      cooldown: wState.cooldown,
+      target: wState.target ? wState.target.name : '',
+      targetHip: wState.target ? 'HIP ' + wState.target.hip : '',
+      targetSky: wState.target
+        ? `RA ${wState.target.ra.toFixed(2)}° · Dec ${wState.target.dec >= 0 ? '+' : ''}${wState.target.dec.toFixed(2)}°`
+        : '',
+      targetRealLy: wState.target ? wState.target.ly : 0,
+      targetLy: wState.target ? worldToLy(wState.target.pos.distanceTo(s.position)) : 0,
+      range: worldToLy(WARP_RANGE),
+      ready: this.ship.fuel >= WARP_FUEL_COST
+    }
+
+    // 速度矢量投影
+    if (s.velocity.length() > 1.5) {
+      const p = s.position.clone().add(s.velocity.clone().normalize().multiplyScalar(130))
+      const v = p.project(this.camera)
+      st.velScreen = {
+        x: clamp((v.x * 0.5 + 0.5) * 100, 2, 98),
+        y: clamp((-v.y * 0.5 + 0.5) * 100, 2, 98),
+        ok: v.z < 1 && Math.abs(v.x) < 1.2 && Math.abs(v.y) < 1.2
+      }
+    } else {
+      st.velScreen = null
+    }
+    st.velocity = { x: s.velocity.x, y: s.velocity.y, z: s.velocity.z }
+    st.position = { x: s.position.x, y: s.position.y, z: s.position.z }
+    st.facing = s.forward()
+    st.missionDays = this.days
+    st.boosting = s.boosting
+
+    // 屏幕标记
+    const w = window.innerWidth
+    const h = window.innerHeight
+    const markers = []
+    for (const wp of this.waypoints) {
+      const v = wp.group.position.clone().project(this.camera)
+      const behind = v.z > 1
+      let x = (v.x * 0.5 + 0.5) * 100
+      let y = (-v.y * 0.5 + 0.5) * 100
+      let edge = false
+      if (behind) { x = 100 - x; y = 100 - y }
+      if (x < 3 || x > 97 || y < 4 || y > 96 || behind) {
+        edge = true
+        x = clamp(x, 4, 96)
+        y = clamp(y, 6, 94)
+      }
+      markers.push({
+        id: wp.id,
+        label: wp.label,
+        x, y,
+        edge,
+        dist: this.ship.position.distanceTo(wp.group.position) / AU,
+        color: '#' + new THREE.Color(wp.color).getHexString()
+      })
+    }
+
+    // 交火标记（第三方空战的中心）
+    st.skirmish = this.skirmish ? this.skirmish.snapshot(s.position) : { active: false }
+    if (st.skirmish.active) {
+      const p = this.skirmish.center
+      const v = p.clone().project(this.camera)
+      const behind = v.z > 1
+      let x = (v.x * 0.5 + 0.5) * 100
+      let y = (-v.y * 0.5 + 0.5) * 100
+      let edge = false
+      if (behind) { x = 100 - x; y = 100 - y }
+      if (x < 3 || x > 97 || y < 4 || y > 96 || behind) {
+        edge = true
+        x = clamp(x, 4, 96)
+        y = clamp(y, 6, 94)
+      }
+      markers.push({
+        id: 9001,
+        label: st.skirmish.kills > 0 ? `交火 · 已毁 ${st.skirmish.kills}` : '不明交火',
+        x, y,
+        edge,
+        dist: this.ship.position.distanceTo(p) / AU,
+        color: '#ff9a4d'
+      })
+    }
+    st.markers = markers
+
+    // 星图（低频更新）
+    if (this.elapsed > this.nextMapUpdate) {
+      this.nextMapUpdate = this.elapsed + 0.25
+      const snap = this.solarSystem.snapshot(this.ship.position, this.sun.group.position)
+      snap.mode = this.mapMode
+      if (this.mapMode === 'galaxy') {
+        snap.galaxy = this.galaxy.snapshot(this.ship.position, this.warp.target)
+      }
+      st.orbitMap = snap
+      st.mapT = this.elapsed
+    }
+  }
+}
+

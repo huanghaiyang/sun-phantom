@@ -1,0 +1,221 @@
+<script setup>
+import { computed } from 'vue'
+import OrbitMap from './OrbitMap.vue'
+
+const props = defineProps({
+  s: { type: Object, required: true }
+})
+
+const heatClass = computed(() => (props.s.heat > 88 ? 'danger' : ''))
+const hullPct = computed(() => Math.max(0, Math.min(100, props.s.hull)))
+const heatPct = computed(() => Math.max(0, Math.min(100, props.s.heat)))
+const radPct = computed(() => Math.max(0, Math.min(100, props.s.radiation)))
+const phantomPct = computed(() => Math.max(0, Math.min(100, (props.s.phantom || 0) * 100)))
+
+const clock = computed(() => {
+  const d = props.s.missionDays || 0
+  const day = Math.floor(d)
+  const frac = d - day
+  const hh = Math.floor(frac * 24)
+  const mm = Math.floor((frac * 24 - hh) * 60)
+  return `D+${String(day).padStart(2, '0')} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
+})
+
+const distLabel = computed(() => {
+  const au = props.s.distAU || 0
+  if (au < 0.02) return (au * 1.496e8).toFixed(0) + ' km'
+  return au.toFixed(4) + ' AU'
+})
+
+const velVec = computed(() => props.s.velScreen)
+
+const warp = computed(() => props.s.warp || { phase: 'idle', charge: 0, cooldown: 0, target: '', targetHip: '', targetSky: '', targetRealLy: 0, targetLy: 0, range: 535, ready: true })
+
+const warpLabel = computed(() => {
+  const w = warp.value
+  if (w.phase === 'transit') return '穿越中'
+  if (w.phase === 'charge') return Math.round(w.charge * 100) + '%'
+  if (!w.ready) return '燃料不足'
+  if (w.cooldown > 0) return '冷却'
+  return '就绪'
+})
+
+const warpColor = computed(() => {
+  const w = warp.value
+  if (w.phase === 'transit') return '#ffffff'
+  if (w.phase === 'charge') return '#6fe3ff'
+  if (!w.ready) return '#ff6a6a'
+  if (w.cooldown > 0) return '#ffb14e'
+  return '#7dffb0'
+})
+
+const warpVeil = computed(() => {
+  const w = warp.value
+  if (w.phase === 'transit') return 1
+  return Math.min(0.5, (w.charge || 0) * 0.55)
+})
+</script>
+
+<template>
+  <div class="hud">
+    <!-- 顶部 -->
+    <div class="hud-top">
+      <div class="hud-panel" style="min-width: 320px; max-width: 44vw;">
+        <div class="label">当前任务 / OBJECTIVE</div>
+        <div class="objective-title">{{ s.objective }}</div>
+        <div class="objective-sub">{{ s.objectiveSub }}</div>
+        <div class="pips" v-if="s.progress && s.progress.total > 0">
+          <i class="pip" v-for="i in s.progress.total" :key="i" :class="{ on: i <= s.progress.n }"></i>
+        </div>
+      </div>
+
+      <div class="hud-panel" style="text-align: center;">
+        <div class="label">珀耳塞福涅号 · 深空漫游</div>
+        <div class="mono" style="font-size: 17px; letter-spacing: 0.16em; color: #e8f6ff;">{{ clock }}</div>
+        <div class="objective-sub mono">距幻象 {{ distLabel }}</div>
+      </div>
+
+      <div class="hud-panel" style="padding: 0; border: none; background: none; backdrop-filter: none;">
+        <OrbitMap :map="s.orbitMap" />
+      </div>
+    </div>
+
+    <!-- 警报 -->
+    <div class="alert-stack">
+      <TransitionGroup name="alert">
+        <div v-for="a in s.alerts" :key="a.id" class="alert" :class="a.level">{{ a.text }}</div>
+      </TransitionGroup>
+    </div>
+
+    <!-- 准星 -->
+    <div class="reticle"><span class="dot"></span></div>
+    <div class="vel-vector" v-if="velVec && velVec.ok"
+         :style="{ left: velVec.x + '%', top: velVec.y + '%' }"></div>
+
+    <!-- 航点标记 -->
+    <div v-for="m in s.markers" :key="m.id" class="marker" :class="{ edge: m.edge }"
+         :style="{ left: m.x + '%', top: m.y + '%', color: m.color }">
+      <span class="diamond"></span>
+      <span class="info">{{ m.label }}<span>{{ m.dist.toFixed(3) }} AU</span></span>
+    </div>
+
+    <!-- 左下：推进 -->
+    <div class="hud-left hud-panel">
+      <div class="label">推进 / PROPULSION</div>
+      <div class="mono" style="display:flex; align-items:baseline; gap:8px; margin-bottom:12px;">
+        <span style="font-size: 30px; letter-spacing: 0.02em; color:#fff;">{{ s.speedKms.toFixed(1) }}</span>
+        <span style="font-size: 10px; letter-spacing: .24em; color: rgba(150,200,225,.6)">KM/S</span>
+        <span v-if="s.cruise"
+              style="margin-left:auto; font-size:9px; letter-spacing:.2em; color:#7dffb0;">CRUISE</span>
+        <span v-else-if="s.boosting && s.throttle > 0.05"
+              style="margin-left:auto; font-size:9px; letter-spacing:.2em; color:#ffb14e;">AFTERBURN</span>
+      </div>
+
+      <div class="gauge">
+        <div class="gauge-head"><span>跃迁场 WARP</span><span class="gauge-val" :style="{ color: warpColor }">{{ warpLabel }}</span></div>
+        <div class="bar"><div class="bar-fill warp" :style="{ width: (warp.charge * 100) + '%' }"></div></div>
+        <div class="warp-target">
+          <span v-if="warp.target">锁定 {{ warp.target }} · {{ warp.targetLy.toFixed(2) }} ly</span>
+          <span v-else>自由跃迁 · {{ warp.range.toFixed(0) }} ly</span>
+        </div>
+        <div class="warp-sky" v-if="warp.target">
+          {{ warp.targetHip }} · 距太阳 {{ warp.targetRealLy.toFixed(1) }} ly
+        </div>
+        <div class="warp-sky" v-if="warp.target">{{ warp.targetSky }}</div>
+      </div>
+
+      <div class="gauge">
+        <div class="gauge-head"><span>节流阀 THR</span><span class="gauge-val">{{ Math.round(s.throttle * 100) }}%</span></div>
+        <div class="bar"><div class="bar-fill fuel" :style="{ width: (s.throttle * 100) + '%' }"></div></div>
+      </div>
+      <div class="gauge">
+        <div class="gauge-head"><span>推进剂 FUEL</span><span class="gauge-val">{{ Math.round(s.fuel) }}%</span></div>
+        <div class="bar"><div class="bar-fill fuel" :style="{ width: s.fuel + '%', opacity: s.fuel < 16 ? 0.45 : 1 }"></div></div>
+      </div>
+      <div class="gauge-head" style="margin-top:10px; justify-content:space-between;">
+        <span>姿态辅助 {{ s.assist ? 'ON' : 'OFF' }}</span>
+        <span :style="{ color: s.angularSpeed > 0.12 ? '#ffb14e' : '#7dffb0' }">ω {{ s.angularSpeed.toFixed(2) }}</span>
+      </div>
+    </div>
+
+    <!-- 右下：船况 -->
+    <div class="hud-right hud-panel">
+      <div class="label">船体状态 / SYSTEMS</div>
+      <div class="gauge">
+        <div class="gauge-head"><span>结构 HULL</span><span class="gauge-val">{{ hullPct.toFixed(0) }}%</span></div>
+        <div class="bar"><div class="bar-fill hull" :style="{ width: hullPct + '%' }"></div></div>
+      </div>
+      <div class="gauge">
+        <div class="gauge-head"><span>热负荷 HEAT</span><span class="gauge-val" :class="heatClass">{{ heatPct.toFixed(0) }}%</span></div>
+        <div class="bar">
+          <div class="bar-fill heat" :style="{ width: heatPct + '%', opacity: heatPct > 88 ? 0.7 : 1 }"></div>
+        </div>
+      </div>
+      <div class="gauge">
+        <div class="gauge-head"><span>辐射 RAD</span><span class="gauge-val">{{ radPct.toFixed(0) }}</span></div>
+        <div class="bar"><div class="bar-fill rad" :style="{ width: radPct + '%' }"></div></div>
+      </div>
+      <div class="gauge">
+        <div class="gauge-head"><span>幻象 PHANTOM</span><span class="gauge-val">{{ phantomPct.toFixed(0) }}%</span></div>
+        <div class="bar">
+          <div class="bar-fill phantom" :style="{ width: phantomPct + '%' }"></div>
+        </div>
+      </div>
+      <div class="gauge-head" v-if="s.skirmish && s.skirmish.active" style="justify-content: space-between;">
+        <span style="color: #ff9a4d">第三方交火</span>
+        <span :style="{ color: s.skirmish.leaving ? '#ffb14e' : '#ff9a4d' }">
+          {{ s.skirmish.leaving ? '脱离中' : s.skirmish.a + ' vs ' + s.skirmish.b }}
+          <template v-if="s.skirmish.kills > 0"> · 击毁 {{ s.skirmish.kills }}</template>
+        </span>
+      </div>
+      <div class="gauge-head" style="margin-top: 10px; justify-content: space-between;">
+        <span>最近恒星</span>
+        <span v-if="s.nearestStar" :style="{ color: s.nearestStar.color }">
+          {{ s.nearestStar.name }} · {{ s.nearestStar.ly.toFixed(1) }} ly
+        </span>
+        <span v-else>—</span>
+      </div>
+      <div class="gauge-head" style="justify-content: space-between;">
+        <span>已探访</span>
+        <span style="color: #7dffb0">{{ s.visited }}/{{ s.totalStars }} · 跃迁 {{ s.jumps }} 次</span>
+      </div>
+      <div class="gauge-head" style="margin-top: 10px; justify-content: space-between;">
+        <span>{{ s.camMode === 'cockpit' ? '驾驶舱视角' : '外部视角' }}</span>
+        <span style="color: rgba(150,200,225,.45)">TAB 切换</span>
+      </div>
+    </div>
+
+    <!-- 底部提示 -->
+    <div class="key-hints">
+      <span><b>W/S</b>节流阀</span>
+      <span><b>A/D·鼠标</b>偏航</span>
+      <span><b>Q/E</b>滚转</span>
+      <span><b>SHIFT</b>加力</span>
+      <span><b>C</b>巡航</span>
+      <span><b>SPACE</b>跃迁</span>
+      <span><b>M</b>星图</span>
+      <span><b>X</b>反推</span>
+      <span><b>F</b>姿态辅助</span>
+      <span><b>TAB</b>视角</span>
+    </div>
+
+    <div class="lock-hint" v-if="!s.locked">
+      <template v-if="s.lockFailed">指针锁定不可用 — 按住左键拖动转向 / 移动鼠标悬停转向</template>
+      <template v-else>点击画面锁定鼠标 · 不锁定也能用（鼠标悬停转向）</template>
+    </div>
+
+    <!-- 跃迁场：充能泛光 / 穿越白场 -->
+    <div class="warp-veil" :class="{ transit: warp.phase === 'transit' }"
+         :style="{ opacity: warpVeil }"></div>
+
+    <!-- 热警告边框 -->
+    <div class="heat-frame" :style="{ opacity: Math.max(0, (s.heat - 70) / 60) }"></div>
+    <div class="heat-frame" v-if="s.cme > 0.1"
+         :style="{ opacity: s.cme * 0.5, boxShadow: 'inset 0 0 180px rgba(255,160,60,0.75)' }"></div>
+  </div>
+</template>
+
+<style scoped>
+.alert-enter-active, .alert-leave-active { transition: all 0.25s ease; }
+.alert-enter-from, .alert-leave-to { opacity: 0; transform: translateY(-8px); }
+</style>
