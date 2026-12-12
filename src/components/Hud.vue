@@ -5,6 +5,7 @@ import OrbitMap from './OrbitMap.vue'
 const props = defineProps({
   s: { type: Object, required: true }
 })
+const emit = defineEmits(['pick-star'])
 
 const heatClass = computed(() => (props.s.heat > 88 ? 'danger' : ''))
 const hullPct = computed(() => Math.max(0, Math.min(100, props.s.hull)))
@@ -76,7 +77,7 @@ const warpVeil = computed(() => {
       </div>
 
       <div class="hud-panel" style="padding: 0; border: none; background: none; backdrop-filter: none;">
-        <OrbitMap :map="s.orbitMap" />
+        <OrbitMap :map="s.orbitMap" @pick="(st) => emit('pick-star', st)" />
       </div>
     </div>
 
@@ -122,6 +123,12 @@ const warpVeil = computed(() => {
           {{ warp.targetHip }} · 距太阳 {{ warp.targetRealLy.toFixed(1) }} ly
         </div>
         <div class="warp-sky" v-if="warp.target">{{ warp.targetSky }}</div>
+        <div class="gauge-head" v-if="s.heading" style="justify-content: space-between; margin-top: 6px;">
+          <span style="color: #ffbe6e">航向 {{ s.heading.name }}</span>
+          <span :style="{ color: (s.heading.aligned || s.heading.arrived) ? '#7dffb0' : '#ffbe6e' }">
+            {{ s.heading.arrived ? '已就位 · H 解除' : (s.heading.aligned ? '已对准 · 空格跃迁' : '自动对准中') }} · {{ (s.heading.distLy || 0).toFixed(1) }} ly
+          </span>
+        </div>
       </div>
 
       <div class="gauge">
@@ -131,6 +138,18 @@ const warpVeil = computed(() => {
       <div class="gauge">
         <div class="gauge-head"><span>推进剂 FUEL</span><span class="gauge-val">{{ Math.round(s.fuel) }}%</span></div>
         <div class="bar"><div class="bar-fill fuel" :style="{ width: s.fuel + '%', opacity: s.fuel < 16 ? 0.45 : 1 }"></div></div>
+      </div>
+      <div class="gauge" v-if="s.mining">
+        <div class="gauge-head">
+          <span>矿石 <b :style="{ color: s.mining.color }">{{ s.mining.name }}</b></span>
+          <span class="gauge-val" :style="{ color: s.mining.color }">
+            {{ s.mining.full ? '燃料已满' : (s.mining.holding ? '开采中' : 'R 开采') }}
+          </span>
+        </div>
+        <div class="bar">
+          <div class="bar-fill" :style="{ width: (s.mining.progress * 100) + '%', background: s.mining.color }"></div>
+        </div>
+        <div class="warp-sky">储量 {{ s.mining.ore }}/{{ s.mining.oreMax }} · 距 {{ s.mining.dist.toFixed(0) }} u</div>
       </div>
       <div class="gauge-head" style="margin-top:10px; justify-content:space-between;">
         <span>姿态辅助 {{ s.assist ? 'ON' : 'OFF' }}</span>
@@ -179,6 +198,22 @@ const warpVeil = computed(() => {
         <span>已探访</span>
         <span style="color: #7dffb0">{{ s.visited }}/{{ s.totalStars }} · 跃迁 {{ s.jumps }} 次</span>
       </div>
+      <div class="gauge" v-if="s.starSystem" style="margin-top: 8px;">
+        <div class="gauge-head">
+          <span>邻近星系 <b style="color: #8fd3ff">{{ s.starSystem.star }}</b></span>
+          <span style="color: rgba(150,200,225,.55)">HIP {{ s.starSystem.hip }}</span>
+        </div>
+        <div class="warp-sky" v-for="b in s.starSystem.bodies" :key="b.name">
+          <span :style="{ color: b.color }">●</span>
+          {{ b.name }} · {{ b.type }} · {{ b.radiusKm }} km
+          <template v-if="b.moons">· {{ b.moons }} 卫</template>
+          <template v-if="b.ring"> · 环</template>
+        </div>
+      </div>
+      <div class="gauge-head" v-if="s.sector" style="justify-content: space-between;">
+        <span>星域</span>
+        <span style="color: #ffd08a">{{ s.sector }}</span>
+      </div>
       <div class="gauge-head" style="margin-top: 10px; justify-content: space-between;">
         <span>{{ s.camMode === 'cockpit' ? '驾驶舱视角' : '外部视角' }}</span>
         <span style="color: rgba(150,200,225,.45)">TAB 切换</span>
@@ -193,6 +228,8 @@ const warpVeil = computed(() => {
       <span><b>SHIFT</b>加力</span>
       <span><b>C</b>巡航</span>
       <span><b>SPACE</b>跃迁</span>
+      <span><b>H</b>设航向</span>
+      <span><b>R</b>采矿</span>
       <span><b>M</b>星图</span>
       <span><b>X</b>反推</span>
       <span><b>F</b>姿态辅助</span>

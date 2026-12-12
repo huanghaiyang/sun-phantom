@@ -57,9 +57,15 @@ export function createStarfield (scene) {
   points.frustumCulled = false
   scene.add(points)
 
-  // 星云穹顶：整片天空的彩色底噪，永远在一切天体之后
+  // 星云穹顶：整片天空的彩色底噪，永远在一切天体之后。
+  // 三组基色由星域（sector.js）实时驱动 —— 飞到不同星区，天空的底色会缓慢换味。
   const domeMat = new THREE.ShaderMaterial({
-    uniforms: {},
+    uniforms: {
+      uA: { value: new THREE.Vector3(0.045, 0.090, 0.200) },
+      uB: { value: new THREE.Vector3(0.105, 0.038, 0.150) },
+      uC: { value: new THREE.Vector3(0.020, 0.105, 0.115) },
+      uBand: { value: 1.0 }
+    },
     vertexShader: /* glsl */`
       varying vec3 vDir;
       void main () {
@@ -70,6 +76,10 @@ export function createStarfield (scene) {
     fragmentShader: /* glsl */`
       precision highp float;
       varying vec3 vDir;
+      uniform vec3 uA;
+      uniform vec3 uB;
+      uniform vec3 uC;
+      uniform float uBand;
       ${NOISE_GLSL}
       float fbm3 (vec3 p) {
         float s = 0.0;
@@ -83,15 +93,18 @@ export function createStarfield (scene) {
         float n1 = fbm3(d * 2.3 + 3.1);
         float n2 = fbm3(d * 5.7 + 11.7);
         float dust = smoothstep(-0.25, 0.65, n1);
-        vec3 c = vec3(0.010, 0.016, 0.038);
-        c += vec3(0.045, 0.090, 0.200) * dust * (0.35 + 1.05 * band);
-        c += vec3(0.105, 0.038, 0.150) * smoothstep(0.15, 0.95, n2) * 0.85;
-        c += vec3(0.020, 0.105, 0.115) * smoothstep(0.05, 0.95, n1 * 0.5 + n2 * 0.9) * 0.85;
-        // 暗尘带：把星云切成丝缕，而不是一层均匀的雾
+        vec3 c = vec3(0.012, 0.018, 0.044);
+        c += uA * dust * (0.45 + 1.25 * band * uBand);
+        c += uB * smoothstep(0.15, 0.95, n2) * 1.05;
+        c += uC * smoothstep(0.05, 0.95, n1 * 0.5 + n2 * 0.9) * 1.05;
+        // 细丝：把星云拉成发光纤维，而不是一层均匀的雾
+        float fil = smoothstep(0.52, 0.96, fbm3(d * 11.0 + 53.0));
+        c += (uA * 0.55 + uC * 0.45) * fil * band * uBand * 1.15;
+        // 暗尘带：把星云切开
         float lane = smoothstep(0.35, -0.10, fbm3(d * 7.5 + 31.0));
         c *= 1.0 - lane * 0.45;
-        c *= 0.30 + 1.15 * band;
-        c *= 0.55;
+        c *= 0.34 + 1.30 * band * uBand;
+        c *= 0.72;
         gl_FragColor = vec4(c, 1.0);
         #include <colorspace_fragment>
       }
@@ -104,6 +117,8 @@ export function createStarfield (scene) {
   dome.renderOrder = -200
   dome.frustumCulled = false
   points.add(dome)
+  points.userData.dome = dome
+  points.userData.domeMat = domeMat
 
   return points
 }

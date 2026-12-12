@@ -144,6 +144,12 @@ export class Mission {
 
     switch (this.stage) {
       case 'drift': {
+        // 兜底：起始的"陀螺仪故障"只当开场氛围，10 秒后自动校准。
+        // 否则玩家一直稳不住姿态就永远背着低阻尼，鼠标手感会一路烂下去。
+        if (this.t > 10 && this.g.ship.gyroFault) {
+          this.g.ship.gyroFault = false
+          this.g.alert('陀螺仪自动校准完成 — 姿态辅助已恢复', 'info')
+        }
         if (this.t > 1.6) {
           this.once('d1', '……电源恢复。主计算机只剩三分之一。珀耳塞福涅号，你还在吗。')
         }

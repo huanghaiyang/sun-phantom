@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { AU, TAU } from './constants.js'
+import { AU, TAU, TIME_SCALE } from './constants.js'
 import { PLANETS, stateAtEpoch, orbitLine } from './OrbitalMechanics.js'
 import { planetTextureSet } from './PlanetTextures.js'
 import {
@@ -212,7 +212,7 @@ export class SolarSystem {
         sat,
         pivot,
         orbitR,
-        speed: 0.055 + Math.random() * 0.18,
+        speed: 0.028 + Math.random() * 0.062,
         phase: Math.random() * TAU,
         blink: Math.random() * TAU
       })
@@ -237,8 +237,10 @@ export class SolarSystem {
       b.holder.position.copy(pos)
       b.posAU = pos.length() / AU
 
-      // 自转（视觉减速，否则无法观看）
-      const spinRate = (TAU / (Math.abs(b.data.day) * 86400)) * 5e5 * 0.02
+      // 自转：按真实自转周期排序，但套一个视觉减速系数。
+      // 原来 0.02 让地球 8.6 秒转一圈（地面像在飞奔），现在 0.0025 → 约 69 秒一圈，
+      // 木星约 35 秒、金星约 3 小时（几乎不动），相对快慢仍忠于真实数据。
+      const spinRate = (TAU / (Math.abs(b.data.day) * 86400)) * TIME_SCALE * 0.0025
       b.spin += spinRate * dt * Math.sign(b.data.day)
       b.mesh.rotation.y = b.spin
       if (b.clouds) {

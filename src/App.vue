@@ -51,6 +51,10 @@ const state = reactive({
   jumps: 0,
   skirmish: { active: false },
   skirmishKills: 0,
+  heading: null,
+  mining: null,
+  starSystem: null,
+  sector: null,
   lastFlare: null,
   cmeActive: false,
   velScreen: null
@@ -129,7 +133,8 @@ onBeforeUnmount(() => {
     <div class="flash-overlay" :style="{ opacity: state.flash * 0.55 }"></div>
 
     <template v-if="screen !== 'intro'">
-      <Hud v-if="screen === 'playing' || screen === 'paused'" :s="state" />
+      <Hud v-if="screen === 'playing' || screen === 'paused'" :s="state"
+         @pick-star="(st) => game && game.setHeadingFromMap(st)" />
       <DialogueBox
         v-if="screen === 'playing' || screen === 'paused'"
         :speaker="dlg.speaker"

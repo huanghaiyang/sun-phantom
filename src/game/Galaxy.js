@@ -301,7 +301,7 @@ export class Galaxy {
       radius: GALAXY_RADIUS,
       points: this.mapPoints,
       stars: this.stars.map(s => ({
-        x: s.pos.x, z: s.pos.z, name: s.name, ly: s.ly,
+        x: s.pos.x, z: s.pos.z, name: s.name, ly: s.ly, hip: s.hip, idx: s.idx,
         color: '#' + new THREE.Color(s.color).getHexString()
       })),
       ship: { x: shipPos.x, z: shipPos.z },

@@ -234,13 +234,16 @@ export class Ship {
     const targetRoll = input.roll * 1.55
 
     if (this.assist && this.gyroFault) {
-      // 陀螺仪故障：操纵权限低、几乎无阻尼，必须手动反向抵消自旋
-      av.x += targetPitch * dt * 0.62
-      av.y += targetYaw * dt * 0.62
-      av.z += targetRoll * dt * 0.78
-      av.multiplyScalar(1 - dt * 0.07)
+      // 陀螺仪故障：操纵权限略低、输入时阻尼偏小，手感发飘但必须能操控。
+      // 关键在于「松手要停」：没有输入时给强阻尼，否则鼠标停了船还在慢慢转，
+      // 玩家会以为方向控制坏了。
+      const hasInput = Math.abs(targetPitch) + Math.abs(targetYaw) + Math.abs(targetRoll) > 1e-3
+      av.x += targetPitch * dt * 1.15
+      av.y += targetYaw * dt * 1.15
+      av.z += targetRoll * dt * 1.6
+      av.multiplyScalar(1 - dt * (hasInput ? 0.45 : 3.4))
     } else if (this.assist) {
-      const k = 1 - Math.exp(-dt * 5.0)
+      const k = 1 - Math.exp(-dt * 8.5)   // 5.0 时转向要 200ms 才到位，像隔着水
       av.x = lerp(av.x, targetPitch, k)
       av.y = lerp(av.y, targetYaw, k)
       av.z = lerp(av.z, targetRoll, k)

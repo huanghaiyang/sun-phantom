@@ -4,9 +4,11 @@ import { ref, watch, onMounted, computed } from 'vue'
 const props = defineProps({
   map: { type: Object, default: null }
 })
+const emit = defineEmits(['pick'])
 
 const canvas = ref(null)
 const SIZE = 168
+const R = 72
 
 const mode = computed(() => (props.map && props.map.mode) || 'local')
 const title = computed(() => (mode.value === 'galaxy' ? '银河投影 · GALAXY' : '黄道投影 · ECLIPTIC'))
@@ -162,6 +164,25 @@ function drawGalaxy (ctx, g) {
     ctx.stroke()
   }
 
+  // 设定航向（暖橙色，与跃迁锁定的青色分开）
+  if (g.heading) {
+    const x = px(g.heading.x)
+    const y = py(g.heading.z)
+    ctx.strokeStyle = 'rgba(255,190,110,0.9)'
+    ctx.lineWidth = 1
+    ctx.setLineDash([1, 3])
+    ctx.beginPath()
+    ctx.moveTo(px(g.ship.x), py(g.ship.z))
+    ctx.lineTo(x, y)
+    ctx.stroke()
+    ctx.setLineDash([])
+    ctx.beginPath()
+    ctx.arc(x, y, 5.6, 0, Math.PI * 2)
+    ctx.stroke()
+    ctx.fillStyle = 'rgba(255,206,150,0.95)'
+    ctx.fillRect(x - 1.2, y - 1.2, 2.4, 2.4)
+  }
+
   // 飞船
   const sx = Math.max(4, Math.min(SIZE - 4, px(g.ship.x)))
   const sy = Math.max(4, Math.min(SIZE - 4, py(g.ship.z)))
@@ -178,13 +199,38 @@ function drawGalaxy (ctx, g) {
 
 watch(() => props.map, draw)
 onMounted(() => draw(props.map))
+
+// 星图上点恒星 = 设定航向：把画布像素换算回银河盘坐标，取 8px 内最近的一颗
+function onClick (ev) {
+  const m = props.map
+  if (!m || m.mode !== 'galaxy' || !m.galaxy) return
+  const c = canvas.value
+  if (!c) return
+  const rect = c.getBoundingClientRect()
+  const lx = ((ev.clientX - rect.left) / rect.width) * SIZE
+  const ly = ((ev.clientY - rect.top) / rect.height) * SIZE
+  const k = R / m.galaxy.radius
+  const cx = SIZE / 2
+  const cy = SIZE / 2
+  let best = null
+  let bd = 11 * 11
+  for (const s of m.galaxy.stars) {
+    const dx = cx + s.x * k - lx
+    const dy = cy + s.z * k - ly
+    const d = dx * dx + dy * dy
+    if (d < bd) { bd = d; best = s }
+  }
+  if (best) emit('pick', best)
+}
 </script>
 
 <template>
   <div class="orbit-map">
     <div class="label" style="margin-bottom:4px">{{ title }}</div>
-    <canvas ref="canvas" :style="{ width: SIZE + 'px', height: SIZE + 'px' }"></canvas>
-    <div class="map-scale">{{ scaleLabel }} · M 切换</div>
+    <canvas ref="canvas" :style="{ width: SIZE + 'px', height: SIZE + 'px' }"
+            :class="{ pickable: mode === 'galaxy' }"
+            @click="onClick"></canvas>
+    <div class="map-scale">{{ mode === 'galaxy' ? '点击恒星设航向 · H 锁准星 · M 切换' : scaleLabel + ' · M 切换' }}</div>
   </div>
 </template>
 
@@ -194,6 +240,8 @@ onMounted(() => draw(props.map))
   border: 1px solid rgba(111, 227, 255, 0.16);
   padding: 8px 10px 6px;
   backdrop-filter: blur(5px);
+  /* 父级 .hud 是 pointer-events:none，星图要能点就必须显式收回事件 */
+  pointer-events: auto;
 }
 .map-scale {
   font-family: var(--mono);
@@ -203,4 +251,5 @@ onMounted(() => draw(props.map))
   text-align: center;
   margin-top: 2px;
 }
+canvas.pickable { cursor: crosshair; }
 </style>
