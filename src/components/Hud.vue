@@ -219,6 +219,26 @@ const warpVeil = computed(() => {
         <span>已探访</span>
         <span style="color: #7dffb0">{{ s.visited }}/{{ s.totalStars }} · 跃迁 {{ s.jumps }} 次</span>
       </div>
+      <div class="gauge-head" v-if="s.bh && s.bh.dist < 30000" style="margin-top: 8px; justify-content: space-between;">
+        <span>人马座 A* · 银心</span>
+        <span :style="{ color: s.bh.dist < s.bh.rs * 30 ? '#ffb36b' : '#c9b7ff' }">
+          {{ (s.bh.dist / s.bh.rs).toFixed(1) }} rs
+        </span>
+      </div>
+      <div class="warp-sky" v-if="s.bh && s.bh.dist < s.bh.rs * 45">
+        视径 {{ Math.round(s.bh.shadow) }}u · τ ×{{ s.bh.dilation.toFixed(3) }}
+      </div>
+      <div class="warp-sky" v-if="s.bh && s.bh.dist < s.bh.rs * 22" style="color: #ff9a5c">
+        ⚠ 潮汐梯度超限 · 请勿再靠近
+      </div>
+      <div class="gauge-head" v-if="s.ground && s.ground.altR < 0.42" style="margin-top: 8px; justify-content: space-between;">
+        <span>近地 · {{ s.ground.name }}</span>
+        <span style="color: #8fd3ff">高度 {{ Math.round(s.ground.alt) }} u</span>
+      </div>
+      <div class="warp-sky" v-if="s.ground && s.ground.altR < 0.42">
+        LOD {{ s.ground.lod }} · {{ Math.round(s.ground.tris / 1000) }}k 面
+        <span v-if="s.ground.life"> · 植被</span><span v-if="s.ground.sea"> · 海洋</span><span v-if="s.ground.land"> · 地形</span>
+      </div>
       <div class="gauge" v-if="s.starSystem" style="margin-top: 8px;">
         <div class="gauge-head">
           <span>邻近星系 <b style="color: #8fd3ff">{{ s.starSystem.star }}</b></span>

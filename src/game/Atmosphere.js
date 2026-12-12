@@ -337,8 +337,9 @@ export class Atmosphere {
       if (frac <= 0) continue
       const center = b.holder.position
       const d = shipPos.distanceTo(center)
-      // 用逼近放大后的实际半径：行星在靠近时会生长，大气壳也得跟着长
-      const R = b.dispRadius || b.radius
+      // 用逼近放大后的实际半径 + 地形高度：行星靠近时会生长，大气壳也得跟着长，
+      // 贴地飞行时"高度"要从脚下那块地算起，不是从球心
+      const R = b.groundR || b.dispRadius || b.radius
       const alt = d - R
       const top = R * frac
       if (alt > top) continue

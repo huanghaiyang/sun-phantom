@@ -14,6 +14,8 @@ import { Sun } from './Sun.js'
 import { SolarActivity } from './SolarActivity.js'
 import { SolarSystem } from './SolarSystem.js'
 import { Atmosphere } from './Atmosphere.js'
+import { PlanetTerrain } from './PlanetTerrain.js'
+import { BlackHole } from './BlackHole.js'
 import { Ship } from './Ship.js'
 import { RelayStation, STATION_DISTANCE } from './RelayStation.js'
 import { createStarfield } from './Starfield.js'
@@ -141,7 +143,15 @@ export class Game {
 
     this.sun = new Sun(this.scene)
     this.solarSystem = new SolarSystem(this.scene)
+    // 银河系中心 · 人马座 A*：4×10⁶ M☉，放在银道面里、尺度压缩后 3.4 万单位外
+    this.blackHole = new BlackHole(this.scene, {
+      position: new THREE.Vector3(0.56, 0.05, -0.83).normalize().multiplyScalar(34000),
+      rs: 90,
+      tilt: 0.42
+    })
     this.atmosphere = new Atmosphere(this.scene, this.camera)
+    // 行星地表层：地形补丁 / 植被 / 天空穹顶，只有贴近岩质行星时才出现
+    this.terrain = new PlanetTerrain(this.scene)
 
     this.activity = new SolarActivity(this.scene, this.sun, {
       onFlare: (f) => {
@@ -1184,8 +1194,13 @@ export class Game {
     // 全局
     this.sun.update(dt, this.elapsed)
     this.solarSystem.update(this.days, dt)
-    // 逼近放大：飞船越靠近行星，行星按视觉尺度生长（真实尺寸在 1200u/AU 的标尺下摆不下）
+    // 逼近放大 + LOD + 地面高度：飞船越靠近行星，行星按视觉尺度生长
     this.solarSystem.updateApproach(s.position, dt)
+    // 地表层：补丁、植被、天空穹顶（只在低空接管）。
+    // 光照方向要跟行星本体一致 —— 行星的太阳在原点，不是跟着飞船的幻象
+    this.terrain.update(s.position, this.solarSystem.bodies, this.camera, this.solarSystem.group.position, dt)
+    // 贴地时关掉近景碎岩：地表场景里不该飘着几十单位大的陨石
+    this.asteroids.suppress = !!this.terrain.active
     this.activity.update(dt, this.elapsed)
     this.station.update(dt, this.elapsed)
     this.mission.update(dt)
@@ -1205,6 +1220,9 @@ export class Game {
 
     // 视角
     this.updateCamera(dt, exposure)
+
+    // 黑洞：引力拖拽 + 视界挡板 + 逐像素光线追踪
+    this.updateBlackHole(dt)
 
     // 银河 / 高速拖尾
     this.galaxy.update(dt, this.elapsed, s.position)
@@ -1370,6 +1388,40 @@ export class Game {
 
   // ── 岩石撞击 ──────────────────────────────────────────────────────────
   // 陨石带不是布景：撞上去会掉结构、掉速度、烫船头。
+  // ── 黑洞：引力、视界挡板、观测状态 ─────────────────────────────────────
+  // 引力是真的按 GM/r² 拖拽，越近越狠；挡板放在盘缘之外，
+  // 所以永远能看全吸积盘和它自己绕上来的那一圈，而不是一头扎进黑屏里。
+  updateBlackHole (dt) {
+    const s = this.ship
+    const bh = this.blackHole
+    if (!s || !bh) return
+    const st = bh.update(dt, this.elapsed, this.camera, s.position)
+    this.state.bh = st
+
+    if (!s.alive) return
+    if (!this._bhDir) this._bhDir = new THREE.Vector3()
+    const dir = this._bhDir
+
+    const a = bh.gravity(s.position, dir)
+    if (a > 0) s.velocity.addScaledVector(dir, a * dt)
+
+    const away = dir.clone().negate()
+    const d = s.position.distanceTo(bh.group.position)
+    if (d < bh.barrier) {
+      s.position.copy(bh.group.position).addScaledVector(away, bh.barrier)
+      const vn = s.velocity.dot(away)
+      if (vn < 0) s.velocity.addScaledVector(away, -vn * 1.7)
+      s.velocity.multiplyScalar(0.72)
+      if (this.bhCd <= 0) {
+        this.bhCd = 2.6
+        this.shake(0.55, 0.8)
+        this.flash(0.10)
+        this.alert(`引力弹弓失效 — 距视界 ${(d / bh.rs).toFixed(1)} rs，被推回安全轨道`, 'danger')
+      }
+    }
+    this.bhCd = Math.max(0, (this.bhCd || 0) - dt)
+  }
+
   updateCollision (dt) {
     const s = this.ship
     const a = this.asteroids
@@ -1520,6 +1572,30 @@ export class Game {
           color: '#' + new THREE.Color(near.star.color).getHexString()
         }
       : null
+
+    // 行星 / 地表读数：只报最近的一颗，HUD 里显示高度、LOD 档与地表类型
+    let bestBody = null
+    let bd = Infinity
+    for (const b of this.solarSystem.bodies) {
+      const d = s.position.distanceTo(b.holder.position)
+      if (d < bd) { bd = d; bestBody = b }
+    }
+    if (bestBody) {
+      const R = bestBody.dispRadius
+      const alt = bd - (bestBody.groundR || R)
+      st.ground = {
+        name: bestBody.data.name,
+        alt: Math.max(0, alt),
+        altR: alt / R,
+        lod: bestBody.lod,
+        tris: [2304, 9728, 36864, 84480][bestBody.lod] || 0,
+        land: !!bestBody.terrainCfg,
+        sea: !!(bestBody.terrainCfg && bestBody.terrainCfg.sea > -9),
+        life: !!(bestBody.terrainCfg && bestBody.terrainCfg.life > 0.05)
+      }
+    } else {
+      st.ground = null
+    }
 
     const wState = this.warp
     st.warp = {

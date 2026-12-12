@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { AU, TAU, TIME_SCALE, clamp } from './constants.js'
 import { PLANETS, stateAtEpoch, orbitLine } from './OrbitalMechanics.js'
 import { planetTextureSet } from './PlanetTextures.js'
+import { terrainNoise } from './jsNoise.js'
 import {
   createPlanetMaterial, createCloudLayer, createAtmosphere, createRing, createSatellite, createHalo
 } from './PlanetVisual.js'
@@ -36,15 +37,55 @@ const AXIAL_TILT = {
 }
 
 const ATMO = {
-  mercury: { color: 0x6b6257, strength: 0.20, power: 3.8 },
-  venus: { color: 0xffd79a, strength: 0.70, power: 2.6 },
-  earth: { color: 0x5aa7f0, strength: 0.80, power: 2.6 },
-  mars: { color: 0xd8a37c, strength: 0.16, power: 3.6 },
-  jupiter: { color: 0xe6c39a, strength: 0.38, power: 3.2 },
-  saturn: { color: 0xf0dfb4, strength: 0.36, power: 3.3 },
-  uranus: { color: 0x9fe8f0, strength: 0.50, power: 2.8 },
-  neptune: { color: 0x6a9bf0, strength: 0.55, power: 2.7 }
+  mercury: { color: 0x6b6257, strength: 0.20, power: 3.8, h: 0.012, density: 0.10 },
+  venus: { color: 0xffd79a, strength: 0.70, power: 2.6, h: 0.105, density: 2.30 },
+  earth: { color: 0x5aa7f0, strength: 0.80, power: 2.6, h: 0.062, density: 1.00 },
+  mars: { color: 0xd8a37c, strength: 0.16, power: 3.6, h: 0.028, density: 0.42 },
+  jupiter: { color: 0xe6c39a, strength: 0.38, power: 3.2, h: 0.055, density: 1.60 },
+  saturn: { color: 0xf0dfb4, strength: 0.36, power: 3.3, h: 0.055, density: 1.50 },
+  uranus: { color: 0x9fe8f0, strength: 0.50, power: 2.8, h: 0.050, density: 1.30 },
+  neptune: { color: 0x6a9bf0, strength: 0.55, power: 2.7, h: 0.050, density: 1.30 }
 }
+
+/**
+ * 地表配方：只有岩质行星有地形层（气态行星没有"地面"这个概念）。
+ *   amp    —— 起伏幅度（占半径比例），地球 5.5% → 视觉上约 40 单位的高差
+ *   sea    —— 海平面（归一化高度），-9 表示没有海
+ *   extent —— 地形补丁的半径（占半径比例）
+ *   fog    —— 大气能见度系数，越大雾越近
+ * 配色不是随便挑的：sand/grass/forest/rock/snow 从低到高排，靠高度 + 坡度 + 纬度混合。
+ */
+const SURFACE = {
+  mercury: {
+    amp: 0.075, sea: -9, extent: 0.62, seg: 150, life: 0, trees: 0, rocks: 1600, atmoTop: 0.014,
+    water: 0x000000, shallow: 0x000000, sand: 0x9a9188, grass: 0x827b74, forest: 0x746e68,
+    rock: 0x53504c, snow: 0xd6d8dc, leaf: 0x000000, leaf2: 0x000000,
+    haze: 0xb3aca1, skyZenith: 0x07090f, skyHorizon: 0x3b3a40, fog: 0.0015, snowLine: 0.66
+  },
+  venus: {
+    amp: 0.032, sea: -9, extent: 0.62, seg: 150, life: 0, trees: 0, rocks: 900, atmoTop: 0.105,
+    water: 0x000000, shallow: 0x000000, sand: 0xdcbf86, grass: 0xc9a866, forest: 0xbb9459,
+    rock: 0x9a7d4f, snow: 0xf2e6c2, leaf: 0x000000, leaf2: 0x000000,
+    haze: 0xe8cd94, skyZenith: 0x7d6236, skyHorizon: 0xe9d3a4, fog: 0.0032, snowLine: 0.80
+  },
+  earth: {
+    amp: 0.055, sea: 0.02, extent: 0.62, seg: 160, life: 1, trees: 5200, rocks: 1400, atmoTop: 0.062,
+    water: 0x0b2d52, shallow: 0x17607d, sand: 0xb8a074, grass: 0x3f6b2f, forest: 0x21451e,
+    rock: 0x6b6259, snow: 0xf2f6fa, leaf: 0x2f6329, leaf2: 0x4a7c31,
+    haze: 0x9dc4e6, skyZenith: 0x1f4f8c, skyHorizon: 0x9fbdd8, fog: 0.0016, snowLine: 0.52
+  },
+  mars: {
+    amp: 0.072, sea: -9, extent: 0.62, seg: 150, life: 0, trees: 0, rocks: 1800, atmoTop: 0.028,
+    water: 0x000000, shallow: 0x000000, sand: 0xb98254, grass: 0xa06a41, forest: 0x8c5a37,
+    rock: 0x6e4530, snow: 0xe8e2da, leaf: 0x000000, leaf2: 0x000000,
+    haze: 0xd9a882, skyZenith: 0x241a12, skyHorizon: 0xbb8d66, fog: 0.0015, snowLine: 0.58
+  }
+}
+
+/** LOD 分级：球体细分档位 + 该档是否开云 / 大气 / 光晕 */
+const LOD_SEG = [
+  [32, 18], [64, 38], [128, 72], [192, 110]
+]
 
 /** 表面细节噪声的采样尺度（物体空间），气态行星按纬向压扁做出条纹 */
 const DETAIL = {
@@ -108,7 +149,7 @@ export class SolarSystem {
       })
 
       const mesh = new THREE.Mesh(
-        new THREE.SphereGeometry(radius, 128, 80),
+        new THREE.SphereGeometry(radius, LOD_SEG[2][0], LOD_SEG[2][1]),
         material
       )
       mesh.name = p.id
@@ -124,10 +165,12 @@ export class SolarSystem {
         tilt.add(clouds)
       }
 
-      // 大气散射壳
-      const atmoCfg = ATMO[p.id] || { color: 0x446688, strength: 0.6, power: 3 }
-      const atmo = createAtmosphere(radius * 1.045, atmoCfg.color, {
-        strength: atmoCfg.strength, power: atmoCfg.power
+      // 大气散射壳：厚度按真实比例给（地球 6% R，金星 10% R），
+      // 它同时是"视线穿越大气的光程"的几何边界，所以不能随便设成 1.045
+      const atmoCfg = ATMO[p.id] || { color: 0x446688, strength: 0.6, power: 3, h: 0.05, density: 1 }
+      const atmo = createAtmosphere(radius * (1 + atmoCfg.h), atmoCfg.color, {
+        strength: atmoCfg.strength, power: atmoCfg.power, density: atmoCfg.density,
+        planetRadius: radius
       })
       holder.add(atmo)
 
@@ -163,12 +206,16 @@ export class SolarSystem {
         mesh,
         clouds,
         atmo,
+        atmoH: atmoCfg.h,
         halo,
         ring,
         radius,
         dispRadius: radius,
+        groundR: radius,
         scaleK: 1,
+        lod: 2,
         posAU: 0,
+        terrainCfg: SURFACE[p.id] || null,
         spin: Math.random() * TAU,
         cloudSpin: Math.random() * TAU
       }
@@ -243,13 +290,38 @@ export class SolarSystem {
     if (b.moon) b.moon.mesh.material.uniforms.uSunDir.value.copy(dir)
   }
 
+  /** 按档位取球体几何（懒加载：只有真的飞到那一档才建） */
+  lodGeometry (b, tier) {
+    if (!b._geos) b._geos = []
+    if (!b._geos[tier]) {
+      const s = LOD_SEG[tier]
+      b._geos[tier] = new THREE.SphereGeometry(b.radius, s[0], s[1])
+    }
+    return b._geos[tier]
+  }
+
+  setLod (b, tier) {
+    if (b.lod === tier) return
+    b.lod = tier
+    b.mesh.geometry = this.lodGeometry(b, tier)
+    // 远景档位把吃像素的东西关掉：这个距离上行星只有几十个像素，
+    // 云壳和光晕加起来反而比球本身还贵
+    if (b.clouds) b.clouds.visible = tier >= 1
+    b.atmo.visible = tier >= 1
+    if (b.halo) b.halo.visible = tier <= 2
+    if (b.ring) b.ring.visible = tier >= 1
+  }
+
   /**
-   * 逼近放大：真实地球半径 6371 km，在 1 AU = 1200 世界单位的标尺下只有 0.0055 单位，
+   * 每颗星的距离 / LOD / 逼近生长 / 地面高度，都在这一个函数里算完。
+   *
+   * 逼近生长：真实地球半径 6371 km，在 1 AU = 1200 世界单位的标尺下只有 0.0055 单位，
    * 照真实比例摆进来什么也看不见。所以尺度分成两段：
-   *   1) 常驻尺度 —— 行星之间、行星与恒星的相对大小照真实比例（第 9 轮已定）
-   *   2) 逼近尺度 —— 玩家靠近到 9R 以内时，这颗行星连续长到 2.45R，
-   *      到 2.45R 时表面几乎铺满视野（地球 300 → 735，视角约 145°），
-   *      再配合拖拽感和大气壳，近距离就不会像一张贴纸。
+   *   1) 常驻尺度 —— 行星之间、行星与恒星的相对大小照真实比例
+   *   2) 逼近尺度 —— 玩家靠近到 12R 以内时，这颗行星连续长到 2.45R
+   * 真正让行星"变大"的不是这个系数，而是**能贴到地表**：
+   * 挡板从 1.022R 挪到地形高度上以后，视角可以从"看一整个球"变成"贴地飞"，
+   * 那时行星占满整个屏幕、地平线自己弯下去。
    * 只放大「最近的那一颗」，避免地金相位对齐时两颗球体互相穿插。
    */
   updateApproach (shipPos, dt) {
@@ -257,15 +329,14 @@ export class SolarSystem {
     let nd = Infinity
     for (const b of this.bodies) {
       const d = shipPos.distanceTo(b.holder.position)
+      b._dist = d
       if (d < nd) { nd = d; nearest = b }
     }
     for (const b of this.bodies) {
       let target = 1
       if (b === nearest) {
         const R = b.radius
-        // d/R 从 9 降到 3 的区间内插值；3R 以内保持满值，表面固定在 2.45R，
-        // 于是飞船被推到 2.57R 左右停住，不会出现"越靠越被挤出去"的震荡
-        const t = clamp((9 - nd / R) / 6, 0, 1)
+        const t = clamp((12 - nd / R) / 9, 0, 1)
         const s = t * t * (3 - 2 * t)
         target = 1 + 1.45 * s
       }
@@ -273,6 +344,29 @@ export class SolarSystem {
       b.scaleK += (target - b.scaleK) * k
       b.holder.scale.setScalar(b.scaleK)
       b.dispRadius = b.radius * b.scaleK
+
+      // ── LOD ────────────────────────────────────────────────────────
+      const dr = b._dist / Math.max(b.dispRadius, 1)
+      // 带回差的档位机：只跨过 8% 的带宽才换档，避免在阈值上疯狂抖
+      let tier = b.lod
+      if (tier === 0 && dr < 15.0) tier = 1
+      else if (tier === 1 && dr < 5.4) tier = 2
+      else if (tier === 1 && dr > 17.0) tier = 0
+      else if (tier === 2 && dr < 1.75) tier = 3
+      else if (tier === 2 && dr > 6.4) tier = 1
+      else if (tier === 3 && dr > 2.0) tier = 2
+      this.setLod(b, tier)
+
+      // 大气壳的真实世界半径跟着生长
+      const au = b.atmo.material.uniforms
+      au.uCenter.value.copy(b.holder.position)
+      au.uPlanetR.value = b.dispRadius
+      au.uAtmoR.value = b.dispRadius * (1 + (b.atmoH || 0.05))
+
+      // 进到壳里面还画这层球 = 整屏白雾（射线从内部出发，光程是整条弦）。
+      // 低空由 PlanetTerrain 的天空穹顶接管，这里必须让位。
+      const insideAtmo = nd < b.dispRadius * (1 + (b.atmoH || 0)) * 1.01
+      b.atmo.visible = tier >= 1 && !insideAtmo
 
       // 光晕是加性混合的大 Sprite，机位进到光晕里面会把整屏刷成灰雾，
       // 所以越贴近行星，外晕越淡
@@ -282,18 +376,44 @@ export class SolarSystem {
         b.halo.material.opacity = (b.halo.userData.strength || 0.3) * fade
       }
     }
+
+    // ── 地面高度（只算最近的一颗：飞船只可能踩在它上面）──────────────
+    for (const b of this.bodies) {
+      if (b !== nearest || !b.terrainCfg) {
+        b.groundR = b.dispRadius
+        continue
+      }
+      const cfg = b.terrainCfg
+      this._inv = this._inv || new THREE.Matrix4()
+      this._p = this._p || new THREE.Vector3()
+      // 世界坐标 → 行星局部（已经除掉 scaleK，回到未缩放半径）
+      this._inv.copy(b.tilt.matrixWorld).invert()
+      this._p.copy(shipPos).applyMatrix4(this._inv)
+      const R = b.radius
+      if (this._p.lengthSq() < 1e-6) this._p.set(0, R, 0)
+      this._p.normalize().multiplyScalar(R)
+      const hn = terrainNoise(this._p.x, this._p.y, this._p.z, R)
+      const h = Math.max(hn, cfg.sea) * R * cfg.amp
+      b.groundR = (R + h) * b.scaleK
+      b.groundH = hn
+    }
   }
 
-  /** 行星表面：返回穿透信息，交给 Game 推出去（用放大后的实际半径） */
+  /**
+   * 行星表面：用**地形高度**而不是球面半径做挡板。
+   * 以前挡在 1.022R（云层外），所以永远只能"看着"一颗球；
+   * 现在贴着山脊 3.4 单位就能擦过去，行星才会真的占满视野。
+   */
   surface (pos, shipRadius = 3.4) {
     let best = null
     for (const b of this.bodies) {
       const c = b.holder.position
       const dx = pos.x - c.x, dy = pos.y - c.y, dz = pos.z - c.z
       const d = Math.sqrt(dx * dx + dy * dy + dz * dz)
-      // 地表挡板放在云层之外（1.022R）：贴着球面停会被云壳整个糊住，
-      // 玩家看到的是一整屏灰雾而不是星球
-      const rr = b.dispRadius * 1.022 + shipRadius
+      // 有地形的行星不能贴着"脚下这一点的高度"飞：
+      // 48 单位以外可能还立着一座山，挡板必须留出山体的余量，否则飞船会直接钻进山脊里
+      const relief = b.terrainCfg ? b.terrainCfg.amp * b.radius * b.scaleK * 0.45 : 0
+      const rr = (b.groundR || b.dispRadius) + shipRadius + relief
       if (d >= rr) continue
       const depth = rr - d
       if (best && depth <= best.depth) continue
@@ -302,6 +422,7 @@ export class SolarSystem {
         body: b,
         name: b.data.name,
         depth,
+        alt: d - (b.groundR || b.dispRadius),
         normal: d > 1e-4
           ? new THREE.Vector3(dx * inv, dy * inv, dz * inv)
           : new THREE.Vector3(0, 1, 0)

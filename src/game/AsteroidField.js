@@ -421,6 +421,9 @@ export class AsteroidField {
   }
 
   updateRocks (shipPos, dt, forward) {
+    // 贴地飞行时把近景碎岩关掉：行星表面已经有自己的地形和植被，
+    // 几十单位大的陨石飘在 200 单位外只会毁掉整个地表场景
+    if (this.suppress) { this.rocks.count = 0; this.solids.length = 0; return }
     // 每 0.25s 重选最近的一条带，避免每帧遍历
     this._nearT -= dt
     if (this._nearT <= 0) {

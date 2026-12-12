@@ -241,39 +241,109 @@ export function createCloudLayer (radius, texture, { opacity = 0.9, segments = 1
   return mesh
 }
 
+/**
+ * 大气散射（单次散射近似，逐像素积分）：
+ *
+ * 老版本是 `pow(1-|N·V|, power)` 的一圈假光——颜色永远是同一个蓝，
+ * 太阳落到边缘也不会变红，因为它根本没有"光程"这个概念。
+ *
+ * 现在做的是真事：从相机沿视线求它与大气壳的两个交点，把这段弦切成 6 段，
+ * 每段按 exp(-h/H) 取密度、按行星本影判可见性，累加光学厚度。
+ * 因为瑞利系数分通道（蓝光衰减最狠），
+ *   · 贴着行星边缘、光程最长 → 蓝光先被吃光 → 边缘泛红（日落色）
+ *   · 光程薄的地方 → 剩下的就是蓝 → 细窄的蓝色大气弧
+ * 这是"真实大气形态"的来源，不是调色调出来的。
+ */
 const ATMO_FRAG = /* glsl */`
   precision highp float;
   uniform vec3 uColor;
   uniform vec3 uSunDir;
+  uniform vec3 uCenter;
+  uniform float uPlanetR;
+  uniform float uAtmoR;
   uniform float uStrength;
-  uniform float uPower;
-  varying vec2 vUv;
-  varying vec3 vN;
+  uniform float uDensity;
+  uniform vec3 uSunColor;
   varying vec3 vWP;
 
   void main () {
-    vec3 N = normalize(vN);
-    vec3 V = normalize(cameraPosition - vWP);
-    float rim = pow(1.0 - abs(dot(N, V)), uPower);
-    vec3 L = normalize(uSunDir);
-    float ndl = dot(N, L);
-    float lit = smoothstep(-0.55, 0.45, ndl);
-    // 逆光侧的那圈亮边：现实里大气前向散射，行星背光时边缘最亮
-    float back = smoothstep(0.35, -0.55, ndl);
-    float a = rim * uStrength * (0.10 + 0.90 * lit);
-    vec3 c = uColor * (0.42 + 1.10 * lit) + vec3(0.20, 0.28, 0.40) * back * rim * 0.9;
-    gl_FragColor = vec4(c, a);
+    vec3 ro = cameraPosition;
+    vec3 rd = normalize(vWP - ro);
+    vec3 oc = ro - uCenter;
+
+    // 视线 ∩ 大气壳
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - uAtmoR * uAtmoR;
+    float disc = b * b - c;
+    if (disc < 0.0) discard;
+    float sq = sqrt(disc);
+    float t0 = -b - sq;
+    float t1 = -b + sq;
+
+    // 行星本体挡住的长度不算大气
+    float cp = dot(oc, oc) - uPlanetR * uPlanetR;
+    float dp = b * b - cp;
+    if (dp > 0.0) {
+      float tp = -b - sqrt(dp);
+      if (tp > 0.0) t1 = min(t1, tp);
+    }
+    t0 = max(t0, 0.0);
+    if (t1 <= t0 + 0.001) discard;
+
+    float thick = max(uAtmoR - uPlanetR, 0.001);
+    float H = thick * 0.36;
+    vec3 beta = vec3(0.52, 1.10, 2.55) * uDensity;
+
+    const int N = 6;
+    float ds = (t1 - t0) / float(N);
+    vec3 od = vec3(0.0);
+    float vis = 0.0;
+
+    for (int i = 0; i < N; i++) {
+      vec3 p = ro + rd * (t0 + ds * (float(i) + 0.5));
+      float hgt = max(length(p - uCenter) - uPlanetR, 0.0);
+      float dens = exp(-hgt / H) * ds / thick;
+      od += beta * dens;
+
+      // 这一点是否在行星本影里
+      vec3 oc2 = p - uCenter;
+      float b2 = dot(oc2, uSunDir);
+      float d2 = b2 * b2 - (dot(oc2, oc2) - uPlanetR * uPlanetR);
+      float litP = (d2 > 0.0 && b2 < 0.0) ? 0.0 : 1.0;
+      vis += dens * litP;
+    }
+
+    vec3 trans = exp(-od);
+    vec3 col = (1.0 - trans) * uSunColor * uStrength;
+
+    // 前向散射：逆光看过去整圈更亮（真实的"日出环"）
+    float mu = dot(rd, uSunDir);
+    float phase = 0.62 + 0.85 * pow(max(mu, 0.0), 6.0);
+    // vis / Σdens = 这条视线上被太阳照到的比例
+    float sumD = od.x / max(beta.x, 0.00001);
+    float lit = clamp(vis / max(sumD, 0.00001), 0.0, 1.0);
+    col *= phase * (0.12 + 0.88 * lit);
+
+    float a = clamp(max(col.r, max(col.g, col.b)) * 1.35, 0.0, 0.94);
+    if (a < 0.004) discard;
+    gl_FragColor = vec4(col, a);
     #include <colorspace_fragment>
   }
 `
 
-export function createAtmosphere (radius, color, { strength = 1.0, power = 3.0, segments = 64 } = {}) {
+export function createAtmosphere (radius, color, {
+  strength = 1.0, power = 3.0, density = 1.0, segments = 64, planetRadius = 0
+} = {}) {
   const mat = new THREE.ShaderMaterial({
     uniforms: {
       uColor: { value: new THREE.Color(color) },
       uSunDir: { value: new THREE.Vector3(1, 0, 0) },
+      uSunColor: { value: new THREE.Color(0xfff0d6) },
+      uCenter: { value: new THREE.Vector3() },
+      uPlanetR: { value: planetRadius || radius * 0.94 },
+      uAtmoR: { value: radius },
       uStrength: { value: strength },
-      uPower: { value: power }
+      uDensity: { value: density }
     },
     vertexShader: PLANET_VERT,
     fragmentShader: ATMO_FRAG,
