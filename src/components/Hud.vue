@@ -180,12 +180,27 @@ const warpVeil = computed(() => {
           <div class="bar-fill phantom" :style="{ width: phantomPct + '%' }"></div>
         </div>
       </div>
-      <div class="gauge-head" v-if="s.skirmish && s.skirmish.active" style="justify-content: space-between;">
-        <span style="color: #ff9a4d">第三方交火</span>
-        <span :style="{ color: s.skirmish.leaving ? '#ffb14e' : '#ff9a4d' }">
-          {{ s.skirmish.leaving ? '脱离中' : s.skirmish.a + ' vs ' + s.skirmish.b }}
-          <template v-if="s.skirmish.kills > 0"> · 击毁 {{ s.skirmish.kills }}</template>
-        </span>
+      <div class="gauge" v-if="s.skirmish && s.skirmish.active">
+        <div class="gauge-head">
+          <span style="color: #ff9a4d">第三方交火</span>
+          <span :style="{ color: s.skirmish.leaving ? '#ffb14e' : '#ff9a4d' }">
+            {{ s.skirmish.leaving ? '脱离中' : s.skirmish.a + ' vs ' + s.skirmish.b }}
+          </span>
+        </div>
+        <div class="warp-sky">
+          击毁 {{ s.skirmish.kills }} · 我击落 {{ s.skirmish.playerKills }}
+          <span v-if="s.skirmish.aggro" style="color:#ff7a5c"> · 已被针对</span>
+          <span v-if="s.skirmish.salvage" style="color:#ffd27a"> · 回收舱 {{ s.skirmish.salvage }}</span>
+        </div>
+      </div>
+      <div class="gauge" v-if="s.weapon">
+        <div class="gauge-head">
+          <span>武器 / WEAPON</span>
+          <span :style="{ color: s.weapon.locked ? '#7dffb0' : 'rgba(150,200,225,.6)' }">
+            {{ s.weapon.locked ? '锁定 ' + s.weapon.dist.toFixed(1) + ' kU' : (s.weapon.hasSkirmish ? '搜索目标' : '待机') }}
+          </span>
+        </div>
+        <div class="warp-sky">{{ '左键/L 开火 · 炮管 ' + Math.round(s.weapon.heat) + '%' }}<span v-if="s.weapon.salvage"> · 已回收 {{ s.weapon.salvage }}</span></div>
       </div>
       <div class="gauge-head" style="margin-top: 10px; justify-content: space-between;">
         <span>最近恒星</span>
@@ -230,6 +245,7 @@ const warpVeil = computed(() => {
       <span><b>SPACE</b>跃迁</span>
       <span><b>H</b>设航向</span>
       <span><b>R</b>采矿</span>
+      <span><b>左键</b>开火</span>
       <span><b>M</b>星图</span>
       <span><b>X</b>反推</span>
       <span><b>F</b>姿态辅助</span>
@@ -237,8 +253,8 @@ const warpVeil = computed(() => {
     </div>
 
     <div class="lock-hint" v-if="!s.locked">
-      <template v-if="s.lockFailed">指针锁定不可用 — 按住左键拖动转向 / 移动鼠标悬停转向</template>
-      <template v-else>点击画面锁定鼠标 · 不锁定也能用（鼠标悬停转向）</template>
+      <template v-if="s.lockFailed">指针锁定不可用 — 右键拖动转向 / 移动鼠标悬停转向</template>
+      <template v-else>点击画面锁定鼠标 · 左键开火 · 不锁定也能用（鼠标悬停转向）</template>
     </div>
 
     <!-- 跃迁场：充能泛光 / 穿越白场 -->

@@ -111,17 +111,18 @@ const PLANET_FRAG = /* glsl */`
     }
 
     ndl = dot(N, L);
-    diff = clamp(ndl, 0.0, 1.0);
-    day = smoothstep(-0.16, 0.40, ndl);
+    // wrap diffuse：晨昏线有厚度，球体不是一刀切成明暗两半
+    diff = clamp((ndl + 0.16) / 1.16, 0.0, 1.0);
+    day = smoothstep(-0.12, 0.32, ndl);
+    float mu = max(dot(N, V), 0.0);
 
-    vec3 col = base * (0.105 + 1.02 * pow(diff, 0.88));
+    vec3 col = base * (0.030 + 1.12 * pow(diff, 1.20));
     col *= 1.0 + relief * 0.55;
     // 星光/散射补光，让夜面不是纯黑
-    col += base * vec3(0.014, 0.022, 0.042);
-    // 晨昏线附近的暖色散射
-    col += base * uAtmoColor * smoothstep(0.30, -0.05, diff) * 0.25 * day;
-    // 边缘轻微变暗，增强球体体积感
-    col *= 0.88 + 0.12 * pow(clamp(dot(N, V), 0.0, 1.0), 0.35);
+    col += base * vec3(0.012, 0.018, 0.034);
+    // 明暗交界带：大气把光侧向散射过来，形成一条暖带（半球感的关键）
+    float term = smoothstep(0.60, 0.10, diff) * smoothstep(0.02, 0.32, diff);
+    col += base * uAtmoColor * term * 0.50 * (0.35 + 0.65 * mu);
 
     // 海洋镜面反光
     if (uHasSpec > 0.5) {
@@ -137,9 +138,12 @@ const PLANET_FRAG = /* glsl */`
       col += n * (1.0 - day) * uNightGain;
     }
 
-    // 大气边缘（球内视角的柱状散射）
-    float fres = pow(1.0 - max(dot(N, V), 0.0), 3.2);
-    col += uAtmoColor * fres * (0.15 + 0.85 * day) * 0.5;
+    // 大气边缘（球内视角的柱状散射）：逆光侧更亮，正对镜头薄
+    float fres = pow(1.0 - mu, 2.8);
+    float back = smoothstep(0.40, -0.50, ndl);
+    col += uAtmoColor * fres * (0.16 + 0.72 * day) * (0.65 + 1.20 * back);
+    // 视向边缘压暗：球面法线转到侧向时自然变暗，强化厚度感
+    col *= 0.72 + 0.28 * pow(mu, 0.30);
 
     gl_FragColor = vec4(col, 1.0);
     #include <colorspace_fragment>
@@ -252,9 +256,12 @@ const ATMO_FRAG = /* glsl */`
     vec3 V = normalize(cameraPosition - vWP);
     float rim = pow(1.0 - abs(dot(N, V)), uPower);
     vec3 L = normalize(uSunDir);
-    float lit = smoothstep(-0.42, 0.55, dot(N, L));
-    float a = rim * uStrength * (0.12 + 0.88 * lit);
-    vec3 c = uColor * (0.5 + 1.0 * lit);
+    float ndl = dot(N, L);
+    float lit = smoothstep(-0.55, 0.45, ndl);
+    // 逆光侧的那圈亮边：现实里大气前向散射，行星背光时边缘最亮
+    float back = smoothstep(0.35, -0.55, ndl);
+    float a = rim * uStrength * (0.10 + 0.90 * lit);
+    vec3 c = uColor * (0.42 + 1.10 * lit) + vec3(0.20, 0.28, 0.40) * back * rim * 0.9;
     gl_FragColor = vec4(c, a);
     #include <colorspace_fragment>
   }
@@ -284,6 +291,8 @@ const RING_FRAG = /* glsl */`
   precision highp float;
   uniform sampler2D uMap;
   uniform vec3 uSunDir;
+  uniform vec3 uPlanetCenter;
+  uniform float uPlanetR;
   uniform float uOpacity;
   varying vec2 vUv;
   varying vec3 vN;
@@ -295,13 +304,27 @@ const RING_FRAG = /* glsl */`
     if (a < 0.004) discard;
     vec3 N = normalize(vN);
     vec3 L = normalize(uSunDir);
-    float lit = 0.35 + 0.75 * abs(dot(N, L));
-    gl_FragColor = vec4(t.rgb * lit, a);
+    vec3 V = normalize(cameraPosition - vWP);
+
+    // 行星在环上的投影：沿朝太阳方向做一次球体相交，命中就压暗
+    float sh = 1.0;
+    if (uPlanetR > 0.0) {
+      vec3 oc = vWP - uPlanetCenter;
+      float tt = -dot(oc, L);
+      float d = length(cross(oc, L));
+      if (tt > 0.0) sh = mix(0.07, 1.0, smoothstep(uPlanetR * 0.86, uPlanetR * 1.10, d));
+    }
+
+    float lit = (0.30 + 0.80 * abs(dot(N, L))) * sh;
+    // 环粒子的前向散射：逆光看过去，环会亮成一条细带
+    float fwd = pow(max(dot(-V, L), 0.0), 5.0);
+    vec3 col = t.rgb * (lit + fwd * 0.55 * sh);
+    gl_FragColor = vec4(col, a);
     #include <colorspace_fragment>
   }
 `
 
-export function createRing (inner, outer, texture, { opacity = 0.85 } = {}) {
+export function createRing (inner, outer, texture, { opacity = 0.85, planetRadius = 0 } = {}) {
   const geo = new THREE.RingGeometry(inner, outer, 220, 4)
   const pos = geo.attributes.position
   const uv = geo.attributes.uv
@@ -315,6 +338,8 @@ export function createRing (inner, outer, texture, { opacity = 0.85 } = {}) {
     uniforms: {
       uMap: { value: texture },
       uSunDir: { value: new THREE.Vector3(1, 0, 0) },
+      uPlanetCenter: { value: new THREE.Vector3() },
+      uPlanetR: { value: planetRadius },
       uOpacity: { value: opacity }
     },
     vertexShader: PLANET_VERT,
@@ -327,6 +352,63 @@ export function createRing (inner, outer, texture, { opacity = 0.85 } = {}) {
   mesh.rotation.x = -Math.PI / 2
   mesh.renderOrder = 3
   return mesh
+}
+
+/** 行星外晕：一张"环状"径向贴图贴在球心，球把中心挡住，只剩球轮廓外的一圈柔光。
+ *  这是"球体浸在气体里"的最强视觉信号——没有它，再好的明暗也像一颗贴纸。
+ *  depthTest 必须开着（否则辉光会盖在行星正面）。
+ *  环的内沿要和 sprite 的世界尺寸对齐：scale=1.30 时，球轮廓落在贴图半径 1/1.30=0.769 处。 */
+let haloTexCache = null
+export function haloTexture () {
+  if (haloTexCache) return haloTexCache
+  const s = 256
+  const c = document.createElement('canvas')
+  c.width = s
+  c.height = s
+  const ctx = c.getContext('2d')
+  const img = ctx.createImageData(s, s)
+  const edge = 0.769
+  const smooth = (a, b, x) => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)))
+    return t * t * (3 - 2 * t)
+  }
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const dx = ((x + 0.5) / s) * 2 - 1
+      const dy = ((y + 0.5) / s) * 2 - 1
+      const r = Math.hypot(dx, dy)
+      const inner = smooth(edge - 0.006, edge + 0.012, r)
+      // 外沿必须在贴图边界（r=1）之前收到 0，否则整个四边形都会亮着——会出现一块方形光斑
+      const outer = 1 - smooth(edge + 0.02, edge + 0.17, r)
+      const a = Math.pow(inner * outer, 1.15) * 0.78
+      const i = (y * s + x) * 4
+      img.data[i] = 255
+      img.data[i + 1] = 255
+      img.data[i + 2] = 255
+      img.data[i + 3] = Math.max(0, Math.min(255, a * 255))
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+  haloTexCache = new THREE.CanvasTexture(c)
+  haloTexCache.colorSpace = THREE.SRGBColorSpace
+  return haloTexCache
+}
+
+export function createHalo (radius, color, { strength = 0.55, scale = 1.30 } = {}) {
+  const mat = new THREE.SpriteMaterial({
+    map: haloTexture(),
+    color,
+    transparent: true,
+    opacity: strength,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    depthTest: true
+  })
+  const sp = new THREE.Sprite(mat)
+  sp.scale.setScalar(radius * 2 * scale)
+  sp.renderOrder = 1
+  sp.userData.strength = strength
+  return sp
 }
 
 /** 卫星/空间站之类的小目标：机体 + 太阳能板 + 闪灯 */

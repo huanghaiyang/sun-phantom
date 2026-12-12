@@ -3,7 +3,7 @@ import { AU, TAU, TIME_SCALE } from './constants.js'
 import { PLANETS, stateAtEpoch, orbitLine } from './OrbitalMechanics.js'
 import { planetTextureSet } from './PlanetTextures.js'
 import {
-  createPlanetMaterial, createCloudLayer, createAtmosphere, createRing, createSatellite
+  createPlanetMaterial, createCloudLayer, createAtmosphere, createRing, createSatellite, createHalo
 } from './PlanetVisual.js'
 
 /**
@@ -128,10 +128,17 @@ export class SolarSystem {
       })
       holder.add(atmo)
 
+      // 外晕：球轮廓外的一圈柔光，让行星"有厚度"，不再是贴在星空上的圆片
+      const halo = createHalo(radius, atmoCfg.color, {
+        strength: p.id === 'earth' || p.id === 'jupiter' || p.id === 'saturn' ? 0.38 : 0.28,
+        scale: 1.30
+      })
+      holder.add(halo)
+
       // 环系统
       let ring = null
       if (p.ring) {
-        ring = createRing(radius * 1.34, radius * 2.32, tex.ring, { opacity: 0.72 })
+        ring = createRing(radius * 1.34, radius * 2.32, tex.ring, { opacity: 0.72, planetRadius: radius })
         tilt.add(ring)
       }
 
@@ -153,6 +160,7 @@ export class SolarSystem {
         mesh,
         clouds,
         atmo,
+        halo,
         ring,
         radius,
         posAU: 0,
@@ -249,6 +257,9 @@ export class SolarSystem {
       }
 
       this.setSunDirection(b, this.tmpSun.set(0, 0, 0))
+
+      // 环阴影：行星中心的世界坐标（环上背光的一段由球体压暗）
+      if (b.ring) b.ring.material.uniforms.uPlanetCenter.value.copy(b.holder.position)
 
       // 地月系统
       if (b.moon) {

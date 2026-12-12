@@ -3,8 +3,11 @@ import { AU, clamp, TAU } from './constants.js'
 
 /**
  * 第三方空战：两派不明战机在随机坐标互射。
- * 玩家只是旁观者 —— 它们不瞄准玩家、不对玩家造成伤害，
- * 但靠得太近时会被它们规避（jink）。
+ *
+ * 玩家默认是旁观者 —— 它们不主动瞄准玩家、不对玩家造成伤害，
+ * 靠得太近时会被规避（jink）。但玩家可以主动开火（faction 2）：
+ * 一旦开火，双方都会在若干秒内把玩家当成目标，于是空战从"看戏"变成"掺一脚"。
+ * 击毁的敌机留下燃烧残骸与可回收的战利品舱，飞过去就能捡。
  */
 
 const FACTION = [
@@ -12,10 +15,15 @@ const FACTION = [
   { key: 'cyan', color: 0x5fe0ff, glow: 0xbff2ff, name: '不明派系 B' }
 ]
 
+const PLAYER_FACTION = 2
+const TRACER_COLOR = [FACTION[0].color, FACTION[1].color, 0x9dffc4]
+
 const FIGHTER_HP = 140
 const TRACER_DMG = 6
-const MAX_TRACERS = 96
-const MAX_BLASTS = 28
+const PLAYER_DMG = 16
+const MAX_TRACERS = 128
+const MAX_BLASTS = 40
+const SALVAGE_TTL = 70
 
 function glowTexture (r, g, b) {
   const c = document.createElement('canvas')
@@ -47,7 +55,12 @@ export class Skirmish {
     this.center = new THREE.Vector3()
     this.fighters = []
     this.kills = 0
+    this.playerKills = 0
     this.lead = 0    // 正数为 A 派占优
+    this.playerAggro = 0   // 玩家开火后双方针对玩家的时间（秒）
+    this.salvage = []      // 玩家击毁留下的回收舱
+    this._playerPos = new THREE.Vector3()
+    this._playerVel = new THREE.Vector3()
 
     this._buildShared()
     this._buildTracers()
@@ -69,6 +82,7 @@ export class Skirmish {
     this.engineTex = glowTexture(190, 230, 255)
     this.sparkTex = glowTexture(255, 220, 170)
     this.blastTex = glowTexture(255, 236, 205)
+    this.salvageTex = glowTexture(255, 214, 138)
 
     this.bodyMat = FACTION.map(f => new THREE.MeshStandardMaterial({
       color: 0x3d4854, metalness: 0.85, roughness: 0.38,
@@ -93,11 +107,24 @@ export class Skirmish {
     this.tracers = []
     for (let i = 0; i < MAX_TRACERS; i++) {
       this.tracers.push({
-        alive: false, faction: 0, ttl: 0,
+        alive: false, faction: 0, ttl: 0, dmg: TRACER_DMG,
         pos: new THREE.Vector3(), dir: new THREE.Vector3(), speed: 4000, len: 150
       })
     }
     this.tracerCursor = 0
+
+    // 弹头光点：1px 的线在 1600px 画面上几乎看不见，加一颗发光弹头才读得出"在开火"
+    this.trHeads = []
+    for (let i = 0; i < MAX_TRACERS; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: this.sparkTex, transparent: true, opacity: 0,
+        blending: THREE.AdditiveBlending, depthWrite: false
+      })
+      const sp = new THREE.Sprite(mat)
+      sp.visible = false
+      this.group.add(sp)
+      this.trHeads.push({ sprite: sp, mat })
+    }
   }
 
   _buildBlasts () {
@@ -177,7 +204,7 @@ export class Skirmish {
     const up = new THREE.Vector3(0, 1, 0)
     for (let f = 0; f < 2; f++) {
       for (let i = 0; i < count; i++) {
-        const { group, engineMat } = this._makeFighter(f)
+        const { group, engine, engineMat } = this._makeFighter(f)
         const side = i % 2 === 0 ? 1 : -1
         const pos = this.center.clone().add(new THREE.Vector3(
           (Math.random() - 0.5) * 900,
@@ -194,6 +221,7 @@ export class Skirmish {
 
         const fighter = {
           group,
+          engine,
           engineMat,
           faction: f,
           vel: foeDir.clone().multiplyScalar(900),
@@ -220,24 +248,61 @@ export class Skirmish {
       })
     }
     this.fighters.length = 0
+    for (let i = this.salvage.length - 1; i >= 0; i--) this._removeSalvage(i)
     for (const t of this.tracers) t.alive = false
+    for (const h of this.trHeads) { h.sprite.visible = false; h.mat.opacity = 0 }
     for (const b of this.blasts) { b.ttl = 0; b.sprite.visible = false; b.mat.opacity = 0 }
     this.active = false
     this.leaving = false
     this.life = 0
+    this.playerAggro = 0
+    this.playerKills = 0
     this.group.visible = false
   }
 
-  _spawnTracer (from, dir, faction, speed) {
+  _spawnTracer (from, dir, faction, speed, dmg = TRACER_DMG) {
     const t = this.tracers[this.tracerCursor]
     this.tracerCursor = (this.tracerCursor + 1) % MAX_TRACERS
     t.alive = true
     t.faction = faction
+    t.dmg = dmg
     t.ttl = 1.25
     t.pos.copy(from)
     t.dir.copy(dir).normalize()
     t.speed = speed
     t.len = 95 + speed * 0.007
+  }
+
+  /** 玩家开火：玩家曳光独立一派，命中任何一方都算数 */
+  playerFire (origin, dir, speed = 6200, dmg = PLAYER_DMG) {
+    if (!this.active) return false
+    this._spawnTracer(origin, dir, PLAYER_FACTION, speed, dmg)
+    this._blast(origin, 30, 0.14)
+    this.playerAggro = 16
+    return true
+  }
+
+  /** 击毁残骸里掉出的回收舱：飞过去能捡燃料与结构件 */
+  _dropSalvage (pos) {
+    const mat = new THREE.SpriteMaterial({
+      map: this.salvageTex, color: 0xffd27a, transparent: true,
+      opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false
+    })
+    const sp = new THREE.Sprite(mat)
+    sp.position.copy(pos)
+    sp.scale.setScalar(44)
+    this.group.add(sp)
+    this.salvage.push({
+      sprite: sp,
+      mat,
+      ttl: SALVAGE_TTL,
+      seed: Math.random() * TAU,
+      vel: new THREE.Vector3(
+        (Math.random() - 0.5) * 30,
+        (Math.random() - 0.5) * 22,
+        (Math.random() - 0.5) * 30
+      )
+    })
   }
 
   _blast (pos, size = 160, life = 0.55) {
@@ -251,13 +316,17 @@ export class Skirmish {
     b.mat.opacity = 1
   }
 
-  update (dt, playerPos, playerSpeed) {
+  update (dt, playerPos, playerSpeed, playerVel) {
     if (!this.active) return
     this.life += dt
+    if (playerPos) this._playerPos.copy(playerPos)
+    if (playerVel) this._playerVel.copy(playerVel)
+    if (this.playerAggro > 0) this.playerAggro = Math.max(0, this.playerAggro - dt)
     const up = new THREE.Vector3(0, 1, 0)
     const tmp = new THREE.Vector3()
     const aimQ = new THREE.Quaternion()
     const mat4 = new THREE.Matrix4()
+    const aimTmp = new THREE.Vector3()
 
     const speed = clamp(760 + playerSpeed * 0.85, 900, 3200)
     const leaving = this.leaving || this.life > this.duration
@@ -268,7 +337,20 @@ export class Skirmish {
     if (!leaving && (aliveA === 0 || aliveB === 0)) this.leaving = true
 
     for (const f of this.fighters) {
-      if (!f.alive) continue
+      if (!f.alive) {
+        // 残骸：带着余速慢慢翻滚、缩小、熄灭，比直接隐藏真实得多
+        if (f.wreck > 0) {
+          f.wreck -= dt
+          f.group.position.addScaledVector(f.vel, dt * 0.32)
+          f.vel.multiplyScalar(1 - dt * 0.22)
+          f.group.rotateZ(dt * 0.9)
+          f.group.rotateX(dt * 0.45)
+          const k = clamp(f.wreck / 2.6, 0, 1)
+          f.group.scale.setScalar(0.55 + 0.45 * k)
+          if (f.wreck <= 0) f.group.visible = false
+        }
+        continue
+      }
       const pos = f.group.position
       const fwd = tmp.set(0, 0, -1).applyQuaternion(f.group.quaternion).clone()
 
@@ -355,6 +437,19 @@ export class Skirmish {
           const dot = dir.dot(newFwd)
           if (dot > bestDot) { bestDot = dot; target = o }
         }
+        // 玩家开过火（playerAggro>0）→ 双方都会把炮口转向玩家。
+        // 没开火时这里永远不成立，玩家可以在地看着，这是世界观里的"旁观者"。
+        if (!target && this.playerAggro > 0 && playerPos) {
+          const pd = playerPos.distanceTo(pos)
+          if (pd < 3200) {
+            const dir = aimTmp.copy(playerPos).sub(pos).normalize()
+            const dot = dir.dot(newFwd)
+            if (dot > 0.93) {
+              bestDot = dot
+              target = { group: { position: playerPos }, vel: this._playerVel, isPlayer: true }
+            }
+          }
+        }
         if (target && f.fireCd <= 0) {
           f.fireCd = 0.16 + Math.random() * 0.14
           f.burst = 4
@@ -381,15 +476,16 @@ export class Skirmish {
       f.group.rotateZ(dt * 0.5 * Math.sin(f.seed + this.life * 0.7))
     }
 
-    this._updateTracers(dt)
+    this._updateTracers(dt, playerPos)
     this._updateBlasts(dt)
+    this._updateSalvage(dt, playerPos)
     this._writeTracers()
 
     // 撤离完毕
     if (this.leaving && this.life > this.duration + 2.6) this.clear()
   }
 
-  _updateTracers (dt) {
+  _updateTracers (dt, playerPos) {
     const a = new THREE.Vector3()
     const b = new THREE.Vector3()
     const line = new THREE.Line3()
@@ -404,26 +500,71 @@ export class Skirmish {
       if (t.ttl <= 0) { t.alive = false; continue }
 
       line.set(a, b)
+      let consumed = false
       for (const f of this.fighters) {
         if (!f.alive || f.faction === t.faction) continue
         const d2 = line.closestPointToPoint(f.group.position, true, closest).distanceToSquared(f.group.position)
         if (d2 < 46 * 46) {
-          f.hp -= TRACER_DMG
+          f.hp -= t.dmg || TRACER_DMG
           f.hit = 0.16
           this._blast(closest, 70, 0.3)
           t.alive = false
+          consumed = true
           if (f.hp <= 0) {
             f.alive = false
+            f.wreck = 7 + Math.random() * 4
+            f.engine.visible = false
+            f.engineMat.opacity = 0
             this.kills++
+            const byPlayer = t.faction === PLAYER_FACTION
+            if (byPlayer) {
+              this.playerKills++
+              this._dropSalvage(f.group.position)
+            }
             this.lead += f.faction === 0 ? -1 : 1
-            this._blast(f.group.position, 260, 0.5)
-            f.group.visible = false
-            if (this.hooks.onKill) this.hooks.onKill(f.group.position, f.faction)
+            this._blast(f.group.position, 300, 0.6)
+            if (this.hooks.onKill) this.hooks.onKill(f.group.position, f.faction, byPlayer)
           }
           break
         }
       }
+
+      // 玩家被击中：只有被激怒（playerAggro>0）时敌机才会瞄玩家，
+      // 但流弹一样算数——所以在交火区里横穿是有代价的。
+      if (!consumed && playerPos && t.faction !== PLAYER_FACTION && this.playerAggro > 0) {
+        const d2 = line.closestPointToPoint(playerPos, true, closest).distanceToSquared(playerPos)
+        if (d2 < 30 * 30) {
+          t.alive = false
+          this._blast(closest, 58, 0.26)
+          if (this.hooks.onPlayerHit) this.hooks.onPlayerHit(t.dmg || TRACER_DMG)
+        }
+      }
     }
+  }
+
+  _updateSalvage (dt, playerPos) {
+    for (let i = this.salvage.length - 1; i >= 0; i--) {
+      const s = this.salvage[i]
+      s.ttl -= dt
+      s.sprite.position.addScaledVector(s.vel, dt)
+      const pulse = 1 + Math.sin(this.life * 3.4 + s.seed) * 0.18
+      s.sprite.scale.setScalar(42 * pulse)
+      s.mat.opacity = s.ttl < 8 ? clamp(s.ttl / 8, 0, 1) * 0.95 : 0.95
+      if (playerPos && s.sprite.position.distanceTo(playerPos) < 230) {
+        this._blast(s.sprite.position, 90, 0.4)
+        this._removeSalvage(i)
+        if (this.hooks.onSalvage) this.hooks.onSalvage(s.sprite.position.clone())
+        continue
+      }
+      if (s.ttl <= 0) this._removeSalvage(i)
+    }
+  }
+
+  _removeSalvage (i) {
+    const s = this.salvage[i]
+    this.group.remove(s.sprite)
+    s.mat.dispose()
+    this.salvage.splice(i, 1)
   }
 
   _updateBlasts (dt) {
@@ -444,6 +585,8 @@ export class Skirmish {
         this.trPos[i * 6 + 0] = this.trPos[i * 6 + 3] = 0
         this.trPos[i * 6 + 1] = this.trPos[i * 6 + 4] = 0
         this.trPos[i * 6 + 2] = this.trPos[i * 6 + 5] = 0
+        const dead = this.trHeads[i]
+        if (dead) { dead.sprite.visible = false; dead.mat.opacity = 0 }
         i++
         continue
       }
@@ -454,7 +597,7 @@ export class Skirmish {
       this.trPos[i * 6 + 3] = tail.x
       this.trPos[i * 6 + 4] = tail.y
       this.trPos[i * 6 + 5] = tail.z
-      const c = FACTION[t.faction].color
+      const c = TRACER_COLOR[t.faction] || 0xffffff
       const r = ((c >> 16) & 255) / 255
       const g = ((c >> 8) & 255) / 255
       const bl = (c & 255) / 255
@@ -465,6 +608,15 @@ export class Skirmish {
       this.trCol[i * 6 + 3] = r * fade * 0.15
       this.trCol[i * 6 + 4] = g * fade * 0.15
       this.trCol[i * 6 + 5] = bl * fade * 0.15
+
+      const head = this.trHeads[i]
+      if (head) {
+        head.sprite.visible = true
+        head.sprite.position.copy(t.pos)
+        head.mat.color.setHex(c)
+        head.mat.opacity = 0.35 + fade * 0.6
+        head.sprite.scale.setScalar(24 * (0.7 + fade * 0.5))
+      }
       i++
     }
     const geo = this.tracerMesh.geometry
@@ -482,6 +634,9 @@ export class Skirmish {
       a: aliveA,
       b: aliveB,
       kills: this.kills,
+      playerKills: this.playerKills,
+      aggro: this.playerAggro > 0,
+      salvage: this.salvage.length,
       leaving: this.leaving || this.life > this.duration
     }
   }

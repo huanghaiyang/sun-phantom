@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { NOISE_GLSL } from './shaders/noise.glsl.js'
 import { TAU, clamp, LY } from './constants.js'
-import { createAtmosphere, createRing } from './PlanetVisual.js'
+import { createAtmosphere, createRing, createHalo } from './PlanetVisual.js'
 
 /**
  * 星表行星系：在 NASA/Hipparcos 的真实恒星坐标之上，给每颗具名恒星生成
@@ -22,7 +22,9 @@ const PLANET_VERT = /* glsl */`
   varying vec3 vW;
   void main () {
     vObj = normalize(position);
-    vN = normalize(normalMatrix * normal);
+    // 世界空间法线：uSunDir / 视线都在世界空间，混用视图空间会让晨昏线跑到错的地方，
+    // 球看起来就"没有体积"（明暗不跟着日照走）
+    vN = normalize(mat3(modelMatrix) * normal);
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vW = wp.xyz;
     gl_Position = projectionMatrix * viewMatrix * wp;
@@ -61,37 +63,76 @@ const PLANET_FRAG = /* glsl */`
     vec3 p = vObj * 2.2 + uSeed * vec3(13.1, 7.7, 3.3);
     float h = fbm3(p);
     vec3 base;
+    float height = 0.5;   // 云顶 / 地形高度（0..1），用来做明暗起伏
+    float cloud = 0.0;
 
     if (uGas > 0.5) {
-      // 气态：纬向条带 + 涡旋，颜色按纬度错位
+      // 气态：两层域扭曲驱动纬向条带，条带本身也有"云顶高度"
       float lat = vObj.y;
-      float warp = fbm3(vec3(p.x * 0.5, p.y * 3.4, p.z * 0.5)) * 0.55;
-      float bands = sin(lat * 11.0 + warp * 3.0) * 0.5 + 0.5;
+      float w1 = fbm3(vec3(p.x * 0.45, p.y * 2.6, p.z * 0.45));
+      float w2 = fbm3(vec3(p.x * 1.7 + w1 * 1.3, p.y * 5.2, p.z * 1.7 - w1));
+      float warp = w1 * 0.30 + w2 * 0.10;
+      float bands = sin(lat * 11.0 + warp * 3.2) * 0.5 + 0.5;
       float fine = fbm3(vec3(p.x * 0.9, (lat + warp * 0.2) * 9.0, p.z * 0.9)) * 0.5 + 0.5;
-      base = mix(uColA, uColB, smoothstep(0.15, 0.85, bands));
-      base = mix(base, uColC, smoothstep(0.45, 0.95, fine) * 0.7);
+      base = mix(uColA, uColB, smoothstep(0.12, 0.88, bands));
+      base = mix(base, uColC, smoothstep(0.40, 0.96, fine) * 0.75);
+      height = fine * 0.62 + (w2 * 0.5 + 0.5) * 0.38;
+      cloud = smoothstep(0.52, 0.94, fine);
+      // 极区雾化：没有这条，条纹会一直贴到极点，球立刻变成贴图球
+      float polarHaze = smoothstep(0.52, 1.0, abs(lat));
+      base = mix(base, mix(uAtmo, vec3(0.62, 0.66, 0.72), 0.45), polarHaze * 0.40);
     } else {
       float elev = h * 0.5 + 0.5;
-      base = mix(uColA, uColB, smoothstep(0.32, 0.78, elev));
-      base = mix(base, uColC, smoothstep(0.62, 0.95, fbm3(p * 2.7 + 9.1) * 0.5 + 0.5) * 0.75);
+      // 山脊：|噪声| 取反，比纯 fbm 更有"隆起"的形体
+      float ridge = 1.0 - abs(fbm3(p * 1.9 + 4.3));
+      ridge = pow(ridge, 2.2);
+      base = mix(uColA, uColB, smoothstep(0.30, 0.80, elev));
+      base = mix(base, uColC, smoothstep(0.55, 0.95, ridge) * 0.38);
       // 极冠
       float polar = smoothstep(0.70, 0.94, abs(vObj.y) + h * 0.10);
       base = mix(base, vec3(0.90, 0.95, 1.0), polar * uIce);
-      // 高地/低地的亮度差
-      base *= 0.80 + 0.42 * elev;
+      // 高地亮、盆地暗：单靠噪声没有高度差，球会显得平
+      base *= 0.58 + 0.68 * elev;
+      base *= mix(1.0, 0.70, smoothstep(0.46, 0.12, elev));
+      // 高频颗粒：贴图/大尺度噪声之外再压一层碎屑，避免表面像塑料
+      float grain = fbm3(vObj * 19.0 + uSeed * 3.7);
+      base *= 1.0 + grain * 0.13;
+      height = elev * 0.68 + ridge * 0.32;
     }
 
+    // ── 光照：这是"体积感"的来源 ────────────────────────────────────
     float ndl = dot(N, L);
-    float diff = max(ndl, 0.0);
-    float day = smoothstep(-0.18, 0.34, ndl);
-    vec3 col = base * uStarColor * (0.085 + 1.05 * pow(diff, 0.9));
-    col += base * vec3(0.010, 0.014, 0.026);      // 星光补光，夜面不死黑
-    // 晨昏线暖散射
-    col += base * uAtmo * smoothstep(0.25, -0.06, diff) * 0.30 * day;
-    // 大气边缘
-    float fres = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-    col += uAtmo * fres * (0.20 + 0.8 * day) * (0.45 + uRough * 0.4);
-    col *= 0.90 + 0.10 * pow(max(dot(N, V), 0.0), 0.35);
+    // 极窄的 wrap：晨昏线略微柔化，但明暗必须拉开，否则整个球是"一片灰"
+    float diff = clamp((ndl + 0.06) / 1.06, 0.0, 1.0);
+    float day = smoothstep(-0.08, 0.26, ndl);
+    float mu = max(dot(N, V), 0.0);
+
+    // 云顶/地形自阴影：凸起处背光面压暗，形成明暗斑驳
+    float selfShade = 1.0 - 0.45 * smoothstep(0.28, 0.95, height) * diff;
+
+    vec3 col = base * uStarColor * (0.020 + 1.16 * pow(diff, 1.30)) * selfShade;
+    col += base * vec3(0.004, 0.006, 0.013);              // 夜面星光补光
+
+    // 明暗交界带：大气把光侧向散射过来，形成一条暖带（半球感的关键）
+    float term = smoothstep(0.50, 0.06, diff) * smoothstep(0.005, 0.22, diff);
+    col += base * uAtmo * term * 0.42 * (0.35 + 0.65 * mu);
+
+    // 大气 rim：逆光侧更亮，正对镜头薄
+    float rimW = pow(1.0 - mu, 3.0);
+    float back = smoothstep(0.40, -0.50, ndl);
+    col += uAtmo * rimW * (0.16 + 0.40 * day) * (0.55 + 1.05 * back) * (0.75 + uRough * 0.35);
+
+    // 视向边缘压暗：球面法线转到侧向时自然变暗，强化球体厚度
+    col *= 0.66 + 0.34 * pow(mu, 0.30);
+    // 夜侧极淡的大气轮廓：没有这条，暗面会被背景吃掉，球像缺了半边
+    col += uAtmo * pow(1.0 - mu, 4.5) * 0.055;
+
+    // 气态行星：宽而弱的云顶高光
+    if (uGas > 0.5) {
+      vec3 H = normalize(L + V);
+      float sp = pow(max(dot(N, H), 0.0), 16.0) * (0.04 + 0.07 * cloud);
+      col += uStarColor * sp;
+    }
 
     gl_FragColor = vec4(col, 1.0);
     #include <colorspace_fragment>
@@ -198,7 +239,8 @@ export class StarSystems {
       const sat = type === 'gas' ? 0.42 + rand() * 0.24 : 0.30 + rand() * 0.42
       const colA = new THREE.Color().setHSL((hue + 1) % 1, sat, 0.22 + rand() * 0.14)
       const colB = new THREE.Color().setHSL((hue + 0.03 + rand() * 0.05) % 1, sat * 0.9, 0.42 + rand() * 0.18)
-      const colC = new THREE.Color().setHSL((hue + 0.55 + rand() * 0.15) % 1, sat * 0.7, type === 'lava' ? 0.52 : 0.30 + rand() * 0.2)
+      // 第三色只做同色系偏移：以前是 +0.55 色相（橙配蓝紫），近看像涂料泼在大理石上
+      const colC = new THREE.Color().setHSL((hue + 0.08 + rand() * 0.12) % 1, sat * 0.75, type === 'lava' ? 0.50 : 0.26 + rand() * 0.16)
 
       const radius = isGas ? 200 + rand() * 220 : isIce ? 90 + rand() * 70 : 45 + rand() * 95
       const orbit = a
@@ -275,16 +317,23 @@ export class StarSystems {
       mesh.name = p.name
       orbitHolder.add(mesh)
 
-      const atmo = createAtmosphere(p.radius * 1.045, p.atmo, {
-        strength: p.gas ? 0.85 : 0.6,
-        power: p.gas ? 2.4 : 3.0
+      const atmo = createAtmosphere(p.radius * 1.05, p.atmo, {
+        strength: p.gas ? 0.78 : 0.58,
+        power: p.gas ? 3.0 : 3.4
       })
       orbitHolder.add(atmo)
+
+      // 外晕：贴在球心，球挡住中心只留一圈柔光，给"这是一颗球"一个轮廓
+      const halo = createHalo(p.radius, p.atmo, {
+        strength: p.gas ? 0.62 : 0.46,
+        scale: 1.30
+      })
+      orbitHolder.add(halo)
 
       let ring = null
       if (p.ring) {
         if (!this.ringTex) this.ringTex = ringTexture()
-        ring = createRing(p.radius * 1.45, p.radius * 2.4, this.ringTex, { opacity: 0.6 })
+        ring = createRing(p.radius * 1.45, p.radius * 2.4, this.ringTex, { opacity: 0.68, planetRadius: p.radius })
         orbitHolder.add(ring)
       }
 
@@ -301,7 +350,7 @@ export class StarSystems {
         return { data: m, mesh: mm, mat: mMat }
       })
 
-      bodies.push({ data: p, mesh, mat, atmo, ring, moons, orbitHolder })
+      bodies.push({ data: p, mesh, mat, atmo, halo, ring, moons, orbitHolder })
     }
 
     const entry = { star, group, bodies, spec }
@@ -333,6 +382,8 @@ export class StarSystems {
     if (near && near.dist < 12000) this.ensure(near.star, shipPos)
 
     const tmp = new THREE.Vector3()
+    const tmp2 = new THREE.Vector3()
+    const tmp3 = new THREE.Vector3()
     for (const entry of this.built.values()) {
       const starPos = entry.star.pos
       for (const b of entry.bodies) {
@@ -347,12 +398,29 @@ export class StarSystems {
           b.ring.rotation.z = p.tilt * 0.4
         }
 
-        // 光照方向：从行星指向它自己的恒星（恒星就在 group 原点）
-        tmp.copy(b.mesh.position).negate()
+        // 行星世界坐标：位置刚改过，得先刷自己的世界矩阵，否则拿到的是上一帧
+        b.mesh.updateWorldMatrix(true, false)
+        const mw = b.mesh.getWorldPosition(tmp2)
+
+        // 环阴影要用世界坐标：环上背光的一段由行星压暗
+        if (b.ring) b.ring.material.uniforms.uPlanetCenter.value.copy(mw)
+
+        // 光照方向：从行星指向它自己的恒星。必须用世界坐标算
+        // （着色器里的法线和视线都在世界空间，用局部差会整体偏掉一个倾角）
+        tmp.copy(starPos).sub(mw)
         if (tmp.lengthSq() < 1e-6) tmp.set(1, 0, 0)
         tmp.normalize()
         b.mat.uniforms.uSunDir.value.copy(tmp)
         b.atmo.material.uniforms.uSunDir.value.copy(tmp)
+        if (b.ring) b.ring.material.uniforms.uSunDir.value.copy(tmp)
+
+        // 外晕跟着球心走：玩家在受光面时更亮，背光侧只留一点（大气前向散射）
+        if (b.halo) {
+          b.halo.position.copy(b.mesh.position)
+          tmp3.copy(shipPos).sub(mw).normalize()
+          const facing = Math.max(0, tmp3.dot(tmp))
+          b.halo.material.opacity = b.halo.userData.strength * (0.45 + 0.75 * facing)
+        }
 
         for (const m of b.moons) {
           const ma = m.data.phase + this.time * (TAU / (m.data.period * 6))

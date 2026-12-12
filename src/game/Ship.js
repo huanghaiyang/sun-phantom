@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { createShipMaterials } from './ShipMaterials.js'
 import {
   AU, SUN_RADIUS, MAX_ACCEL, BOOST_ACCEL, MAX_SPEED, RCS_ACCEL,
   MAX_FUEL, GRAVITY_K, RADIATOR_COOL, OVERHEAT_DAMAGE, TAU, clamp, lerp,
@@ -27,9 +28,12 @@ function glowTexture () {
 }
 
 export class Ship {
-  constructor (scene) {
+  constructor (scene, renderer) {
     this.root = new THREE.Group()
     scene.add(this.root)
+
+    // PBR 材质组：需要 renderer 烘 PMREM 环境图（金属必须有东西可反射）
+    this.pbr = createShipMaterials(renderer)
 
     this.velocity = new THREE.Vector3()
     this.angularVelocity = new THREE.Vector3()
@@ -50,13 +54,14 @@ export class Ship {
   }
 
   build () {
-    const hullMat = new THREE.MeshStandardMaterial({ color: 0xdbe4ee, metalness: 0.42, roughness: 0.52 })
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x232a33, metalness: 0.75, roughness: 0.55 })
-    const steelMat = new THREE.MeshStandardMaterial({ color: 0x7c8898, metalness: 0.95, roughness: 0.32 })
-    const glassMat = new THREE.MeshStandardMaterial({
-      color: 0x0b1a24, metalness: 1.0, roughness: 0.06,
-      emissive: new THREE.Color(0x0d3a4a), emissiveIntensity: 1.1
-    })
+    const P = this.pbr
+    const hullMat = P.hull
+    const darkMat = P.dark
+    const steelMat = P.steel
+    const paintMat = P.paint
+    const amberMat = P.amber
+    const tileMat = P.tile
+    const glassMat = P.glass
 
     // 主体（车削轮廓，机头朝 -Z）
     const profile = [
@@ -69,6 +74,31 @@ export class Ship {
     hull.geometry.rotateX(-Math.PI / 2)
     hull.castShadow = true
     this.root.add(hull)
+
+    // 涂装环带：只保留机尾一圈警示色（整条腰带的涂装在追尾视角里会盖住板缝）
+    const bandMat = paintMat.clone()
+    bandMat.side = THREE.DoubleSide
+    const band = new THREE.Mesh(
+      new THREE.LatheGeometry([
+        new THREE.Vector2(0.938, 0.02),
+        new THREE.Vector2(0.952, -0.28),
+        new THREE.Vector2(0.944, -0.44)
+      ], 56),
+      bandMat
+    )
+    band.geometry.rotateX(-Math.PI / 2)
+    this.root.add(band)
+
+    // 机尾警示环
+    const warnRing = new THREE.Mesh(
+      new THREE.LatheGeometry([
+        new THREE.Vector2(0.930, -1.02),
+        new THREE.Vector2(0.916, -1.16)
+      ], 56),
+      amberMat || paintMat
+    )
+    warnRing.geometry.rotateX(-Math.PI / 2)
+    this.root.add(warnRing)
 
     // 机头深色隔热瓦
     const nose = new THREE.Mesh(new THREE.ConeGeometry(0.5, 1.1, 32), darkMat)
@@ -88,23 +118,61 @@ export class Ship {
     this.root.add(canopy)
 
     // 驾驶舱内灯
-    const cockpitLight = new THREE.PointLight(0x54d8ff, 1.2, 7, 2)
+    const cockpitLight = new THREE.PointLight(0x54d8ff, 0.5, 6, 2)
     cockpitLight.position.set(0, 0.3, -1.4)
     this.root.add(cockpitLight)
 
-    // 机翼（后掠）
+    // 机翼（后掠）：整片翼做成子组，前缘条 / 挂架 / 吊舱都挂在局部坐标里，
+    // 免得以后改后掠角时零件错位
     const wingGeo = new THREE.BoxGeometry(3.3, 0.1, 1.25)
     for (const s of [-1, 1]) {
-      const wing = new THREE.Mesh(wingGeo, hullMat)
-      wing.position.set(s * 1.95, -0.1, 0.85)
-      wing.rotation.y = s * 0.30
-      wing.rotation.z = s * -0.06
-      this.root.add(wing)
+      const wingGrp = new THREE.Group()
+      wingGrp.position.set(s * 1.95, -0.1, 0.85)
+      wingGrp.rotation.y = s * 0.30
+      wingGrp.rotation.z = s * -0.06
+      this.root.add(wingGrp)
+
+      const wing = new THREE.Mesh(wingGeo, P.wing)
+      wingGrp.add(wing)
+
+      // 前缘：不锈钢条，逆光时是一条亮线，能把机翼从背景里"切"出来
+      const strake = new THREE.Mesh(new THREE.BoxGeometry(3.32, 0.055, 0.11), steelMat)
+      strake.position.set(0, 0.0, -0.63)
+      wingGrp.add(strake)
+      // 前缘内侧的深色隔热条
+      const heatStrip = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.02, 0.16), tileMat)
+      heatStrip.position.set(0, 0.055, -0.52)
+      wingGrp.add(heatStrip)
+      // 翼根整流罩
+      const fillet = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.24, 1.45), hullMat)
+      fillet.position.set(-1.32, -0.01, 0.02)
+      wingGrp.add(fillet)
+      // 翼下挂架 + 吊舱
+      const pylon = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.2, 0.46), darkMat)
+      pylon.position.set(1.15, -0.13, 0.02)
+      wingGrp.add(pylon)
+      const pod = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.105, 0.86, 14), steelMat)
+      pod.rotation.x = Math.PI / 2
+      pod.position.set(1.15, -0.28, 0.0)
+      wingGrp.add(pod)
+      const podNose = new THREE.Mesh(new THREE.ConeGeometry(0.105, 0.26, 14), darkMat)
+      podNose.rotation.x = -Math.PI / 2
+      podNose.position.set(1.15, -0.28, -0.56)
+      wingGrp.add(podNose)
+      // 翼面检修盖板（凸出一点，掠光时有明暗台阶）
+      for (let i = 0; i < 3; i++) {
+        const hatch = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.03, 0.34), paintMat)
+        hatch.position.set(-0.55 + i * 0.62, 0.055, 0.36)
+        wingGrp.add(hatch)
+      }
 
       const wingTip = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.14, 0.5), darkMat)
-      wingTip.position.set(s * 3.35, -0.05, 1.28)
-      wingTip.rotation.y = s * 0.30
-      this.root.add(wingTip)
+      wingTip.position.set(1.4, 0.05, 0.43)
+      wingGrp.add(wingTip)
+      // 翼尖警示色：整条翼尖涂琥珀漆，远看就是一块识别色块
+      const tipPaint = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.03, 1.16), amberMat)
+      tipPaint.position.set(1.52, 0.058, 0.02)
+      wingGrp.add(tipPaint)
 
       // 翼尖导航灯
       const navColor = s < 0 ? 0xff3344 : 0x33ff88
@@ -116,23 +184,29 @@ export class Ship {
       this.root.add(this['navLight' + (s < 0 ? 'L' : 'R')])
     }
 
-    // 散热板
+    // 散热板：深色金属 + 高温时自发光，法线沿用同一套面板
     this.radiators = []
-    const radGeo = new THREE.BoxGeometry(2.7, 0.045, 1.9)
+    const radGeo = new THREE.BoxGeometry(1.95, 0.05, 1.4)
     for (const s of [-1, 1]) {
-      const mat = new THREE.MeshStandardMaterial({
-        color: 0x3d4756, metalness: 0.8, roughness: 0.5,
-        emissive: new THREE.Color(0xff4a10), emissiveIntensity: 0
-      })
+      const mat = P.dark.clone()
+      mat.color = new THREE.Color(0x1e242c)
+      mat.metalness = 0.2
+      mat.roughness = 0.82
+      // 清漆层在大块平面上会变成一整片暖色高光，把板面洗成土黄，必须去掉
+      mat.clearcoat = 0
+      mat.clearcoatRoughness = 1
+      mat.emissive = new THREE.Color(0xff4a10)
+      mat.emissiveIntensity = 0
+      mat.envMapIntensity = 0.2
       const rad = new THREE.Mesh(radGeo, mat)
-      rad.position.set(s * 2.1, 0.16, -0.55)
+      rad.position.set(s * 2.45, 0.17, -0.5)
       rad.rotation.z = s * -0.06
       this.root.add(rad)
       this.radiators.push(mat)
       // 支撑臂
-      const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 1.2, 5), steelMat)
+      const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 1.5, 5), steelMat)
       arm.rotation.z = Math.PI / 2
-      arm.position.set(s * 1.2, 0.12, -0.55)
+      arm.position.set(s * 1.75, 0.12, -0.5)
       this.root.add(arm)
     }
 
@@ -202,6 +276,72 @@ export class Ship {
     const stripTop = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.04, 1.6), stripMat)
     stripTop.position.set(0, 0.93, 0.4)
     this.root.add(stripTop)
+
+    // ── 硬表面结构件 ──
+    // 贴图只能骗到"表面"，轮廓上还必须有真实的凸起、凹槽和螺栓环，
+    // 否则在追尾视角里永远是一根光滑的胶囊。
+    const add = (geo, mat, x, y, z, rx = 0, ry = 0, rz = 0) => {
+      const m = new THREE.Mesh(geo, mat)
+      m.position.set(x, y, z)
+      m.rotation.set(rx, ry, rz)
+      this.root.add(m)
+      return m
+    }
+
+    // 背脊甲板（平板一块，硬表面的"平面"靠它撑住）+ 龙骨 + 环向加强肋
+    add(new THREE.BoxGeometry(0.84, 0.16, 2.5), hullMat, 0, 0.78, 0.5)
+    add(new THREE.BoxGeometry(0.20, 0.025, 2.4), paintMat, 0, 0.865, 0.5)
+    add(new THREE.BoxGeometry(0.30, 0.14, 2.9), darkMat, 0, 0.90, 0.55)
+    for (let i = 0; i < 4; i++) {
+      add(new THREE.BoxGeometry(0.40, 0.07, 0.08), steelMat, 0, 0.98, -0.55 + i * 0.74)
+    }
+    // 背脊散热格栅（深色薄片，掠光时形成梳齿状阴影）
+    for (let i = 0; i < 6; i++) {
+      add(new THREE.BoxGeometry(0.22, 0.02, 0.06), tileMat, 0, 0.99, 1.15 + i * 0.075)
+    }
+
+    // 舷侧装甲板：喷涂层 + 裸金属压条
+    for (const s of [-1, 1]) {
+      add(new THREE.BoxGeometry(0.05, 0.44, 1.7), paintMat, s * 0.928, 0.02, 0.5, 0, s * 0.045, 0)
+      add(new THREE.BoxGeometry(0.05, 0.05, 1.72), steelMat, s * 0.94, 0.245, 0.5, 0, s * 0.045, 0)
+      add(new THREE.BoxGeometry(0.04, 0.26, 0.62), darkMat, s * 0.95, 0.2, -0.78, 0, s * 0.05, 0)
+      // 舷侧检修口（凹进去一格）
+      add(new THREE.BoxGeometry(0.03, 0.16, 0.3), steelMat, s * 0.955, -0.12, -0.35, 0, s * 0.05, 0)
+    }
+
+    // RCS 姿态喷口：四组，接在机头两侧
+    const nozzleGeo = new THREE.CylinderGeometry(0.05, 0.026, 0.13, 10, 1, true)
+    for (const sx of [-1, 1]) {
+      for (const sy of [-1, 1]) {
+        add(new THREE.BoxGeometry(0.12, 0.12, 0.2), darkMat, sx * 0.6, sy * 0.5, -1.95)
+        // 朝外喷（沿 ±X 方向）
+        add(nozzleGeo, steelMat, sx * 0.7, sy * 0.5, -1.95, 0, 0, sx * Math.PI / 2)
+        // 朝后喷（沿 +Z）
+        add(nozzleGeo, steelMat, sx * 0.6, sy * 0.5, -1.83, Math.PI / 2, 0, 0)
+      }
+    }
+
+    // 发动机安装环（把尾喷管和船体"焊"在一起）
+    const ringGeo = new THREE.TorusGeometry(0.375, 0.042, 8, 22)
+    for (const s of [-1, 1]) {
+      add(ringGeo, steelMat, s * 0.52, -0.12, 2.30)
+      add(new THREE.TorusGeometry(0.47, 0.03, 8, 22), steelMat, s * 0.52, -0.12, 3.14)
+    }
+
+    // 座舱框架：两道环箍，玻璃弧形靠它读出"厚度"
+    for (const cz of [-1.02, -1.62]) {
+      const arch = add(new THREE.TorusGeometry(0.5, 0.024, 6, 20, Math.PI), steelMat, 0, 0.47, cz)
+      arch.scale.set(1.06, 0.94, 1)
+    }
+
+    // 天线鞭
+    add(new THREE.CylinderGeometry(0.016, 0.012, 0.95, 6), steelMat, -0.34, 1.18, 1.42, 0, 0, 0.22)
+    add(new THREE.CylinderGeometry(0.016, 0.012, 0.7, 6), steelMat, 0.36, 1.12, 1.5, 0, 0, -0.3)
+
+    // 尾部设备舱散热片
+    for (let i = 0; i < 4; i++) {
+      add(new THREE.BoxGeometry(1.32, 0.02, 0.05), steelMat, 0, 0.475, 2.15 + i * 0.11)
+    }
 
     this.root.scale.setScalar(1.0)
   }

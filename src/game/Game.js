@@ -21,6 +21,7 @@ import { Galaxy } from './Galaxy.js'
 import { WarpFX } from './WarpFX.js'
 import { Skirmish } from './Skirmish.js'
 import { AsteroidField } from './AsteroidField.js'
+import { DustFlow } from './DustFlow.js'
 import { NebulaField } from './NebulaField.js'
 import { sectorAt } from './sector.js'
 import { StarSystems } from './StarSystems.js'
@@ -62,6 +63,12 @@ export class Game {
     this.heading = null
     this.headingLockT = 0
     this.headingHold = false
+
+    // 武器：锁定机头前方最近的目标，左键（或 L）开火。弹道不设弹量，只发热。
+    this.weapon = { cd: 0, shots: 0, heat: 0, target: null, locked: false, dist: 0, fired: false }
+    this.hitCd = 0          // 撞击 / 中弹提示的节流
+    this.dmgCd = 0          // 中弹无敌帧
+    this.salvageCount = 0
 
     this.setupRenderer()
     this.setupScene()
@@ -121,6 +128,7 @@ export class Game {
     this.scene.add(this.fillLight.target)
 
     this.starfield = createStarfield(this.scene)
+    this.dust = new DustFlow(this.scene)
     this.nebula = new NebulaField(this.scene)
     this.galaxy = new Galaxy(this.scene)
     this.asteroids = new AsteroidField(this.scene, this.galaxy.stars)
@@ -146,19 +154,45 @@ export class Game {
       }
     })
 
-    this.ship = new Ship(this.scene)
+    this.ship = new Ship(this.scene, this.renderer)
     this.warpFX = new WarpFX(this.scene)
     this.skirmish = new Skirmish(this.scene, {
       onFire: (pos) => {
         if (pos.distanceTo(this.ship.position) < 2200) this.audio.blip(320 + Math.random() * 260, 0.05, 'square', 0.022)
       },
-      onKill: (pos) => {
+      onKill: (pos, faction, byPlayer) => {
         const d = pos.distanceTo(this.ship.position)
         if (d < 4200) {
           this.audio.blip(86, 0.5, 'sine', 0.05)
           this.shake(d < 900 ? 0.5 : 0.12, 0.7)
         }
         this.state.skirmishKills = this.skirmish.kills
+        if (byPlayer) this.alert('击毁敌机 — 残骸里掉了个回收舱，飞过去捡', 'info')
+      },
+      // 中弹：结构受损但不会直接判死，留出逃跑的余地
+      onPlayerHit: (dmg) => {
+        const s = this.ship
+        if (!s.alive) return
+        // 0.22s 命中无敌帧：一轮连射只吃一两发，否则四机围殴两秒就完
+        if (this.dmgCd > 0) return
+        this.dmgCd = 0.22
+        s.hull = Math.max(0, s.hull - dmg * 0.62)
+        this.shake(0.45, 0.5)
+        this.flash(0.16)
+        if (this.hitCd <= 0) {
+          this.hitCd = 1.4
+          this.audio.alarm()
+          this.alert(`中弹 — 结构 ${Math.round(s.hull)}%（脱离交火或还击）`, 'danger')
+        }
+        if (s.hull <= 0) s.hull = 1
+      },
+      onSalvage: () => {
+        const s = this.ship
+        this.salvageCount++
+        s.fuel = Math.min(MAX_FUEL, s.fuel + 12)
+        s.hull = Math.min(100, s.hull + 5)
+        this.audio.confirm()
+        this.alert(`回收残骸：推进剂 +12% · 结构 +5%（累计 ${this.salvageCount}）`, 'info')
       }
     })
     this.skirmishTimer = 26 + Math.random() * 26
@@ -187,7 +221,7 @@ export class Game {
     this.look = { yaw: 0, pitch: 0 }        // 平滑后的转向指令
     this.rollPulse = 0                       // Q/E 单次横滚脉冲（旧字段，保留兼容）
     this.rollBurst = 0                       // Q/E 待执行的定角横滚（弧度）
-    this.pointer = { dx: 0, dy: 0, x: 0, y: 0, inside: false, down: false, dragged: 0, lastX: 0, lastY: 0, uiHover: false }
+    this.pointer = { dx: 0, dy: 0, x: 0, y: 0, inside: false, down: false, right: false, dragged: 0, lastX: 0, lastY: 0, uiHover: false }
     this.mouseMode = 'hover'                // hover | lock | drag
     this.lockFailed = false
 
@@ -248,8 +282,8 @@ export class Game {
         this.pointer.dx += mx
         this.pointer.dy += my
         this.mouseMode = 'lock'
-      // 2) 按住左键拖动：锁定被浏览器拒绝时的兜底
-      } else if (this.pointer.down) {
+      // 2) 按住右键拖动：锁定被浏览器拒绝时的兜底（左键已让给开火）
+      } else if (this.pointer.right) {
         this.pointer.dx += mx
         this.pointer.dy += my
         this.pointer.dragged += Math.abs(mx) + Math.abs(my)
@@ -279,12 +313,23 @@ export class Game {
     }
 
     this.onMouseDown = (e) => {
-      if (this.paused || e.button !== 0) return
-      this.pointer.down = true
-      this.pointer.dragged = 0
-      this.requestLock()
+      if (this.paused) return
+      if (e.button === 0) {
+        // 左键：开火（按住连发）。同时也用来请求指针锁定。
+        this.pointer.down = true
+        this.requestLock()
+      } else if (e.button === 2) {
+        // 右键：拖动转向兜底（锁定失败时用）
+        this.pointer.right = true
+        this.pointer.dragged = 0
+        this.requestLock()
+      }
     }
-    this.onMouseUp = () => { this.pointer.down = false }
+    this.onMouseUp = (e) => {
+      if (e && e.button === 2) this.pointer.right = false
+      else this.pointer.down = false
+    }
+    this.onContextMenu = (e) => e.preventDefault()
     this.onMouseLeave = () => { this.pointer.inside = false }
     this.onLockError = () => {
       this.lockFailed = true
@@ -294,6 +339,7 @@ export class Game {
     this.onBlur = () => {
       this.keys.clear()
       this.pointer.down = false
+      this.pointer.right = false
       this.look.yaw = 0
       this.look.pitch = 0
       this.rollPulse = 0
@@ -320,6 +366,7 @@ export class Game {
     window.addEventListener('pointerlockchange', this.onPointerLock)
     document.addEventListener('pointerlockerror', this.onLockError)
     this.canvas.addEventListener('mousedown', this.onMouseDown)
+    this.canvas.addEventListener('contextmenu', this.onContextMenu)
     this.canvas.addEventListener('mouseleave', this.onMouseLeave)
   }
 
@@ -551,7 +598,7 @@ export class Game {
   updateSkirmish (dt) {
     const transit = this.warp.phase === 'transit'
     this.skirmishTimer -= dt
-    if (!transit) this.skirmish.update(dt, this.ship.position, this.ship.velocity.length())
+    if (!transit) this.skirmish.update(dt, this.ship.position, this.ship.velocity.length(), this.ship.velocity)
     if (!this.skirmish.active && !transit && this.skirmishTimer <= 0) this.spawnSkirmish()
   }
 
@@ -1011,7 +1058,7 @@ export class Game {
       this.state.locked = lockedNow
       if (lockedNow) { this.mouseMode = 'lock'; this.lockFailed = false } else if (this.mouseMode === 'lock') this.mouseMode = 'hover'
     }
-    const dragging = this.pointer.down && this.pointer.dragged > 5
+    const dragging = this.pointer.right && this.pointer.dragged > 5
 
     // 关键：按「像素/秒」而不是「每帧像素」给指令。帧率低时一帧位移大，
     // 旧写法会直接顶到满舵再瞬停，手感一顿一顿；归一化后 30fps 与 144fps 一致。
@@ -1097,8 +1144,9 @@ export class Game {
     this.station.update(dt, this.elapsed)
     this.mission.update(dt)
 
-    // 第三方空战：随机遭遇
+    // 第三方空战：随机遭遇（玩家开火后会反过来被针对）
     this.updateSkirmish(dt)
+    this.updateWeapon(dt, warping)
 
     // 航点脉冲
     for (const w of this.waypoints) {
@@ -1135,6 +1183,7 @@ export class Game {
     if (nearStar && nearStar.star && nearStar.dist < 14000) this._astColor.setHex(nearStar.star.color)
     else this._astColor.setHex(0xffeccd)
     this.asteroids.update(dt, s.position, this._astDir, this._astColor, s.forward())
+    this.updateCollision(dt)
 
     // 采矿（R 键，需贴近富矿）
     this.updateMining(dt)
@@ -1142,6 +1191,8 @@ export class Game {
       ? Math.sin(Math.PI * clamp(this.warp.t / WARP_TRANSIT, 0, 1))
       : 0
     this.warpFX.update(dt, this.camera, s.velocity.length(), warpK)
+    // 星际尘埃：真空里唯一的"参照物"，速度全靠它读出来
+    this.dust.update(dt, s.position, s.velocity, s.forward(), this._sector, warpK, s.boosting && s.throttle > 0.05 ? 1 : 0)
 
     // 恒星抵达记录：跃迁落地与巡航抵达共用一处，避免重复警报
     const near = this.galaxy._nearest
@@ -1162,6 +1213,107 @@ export class Game {
     }
 
     this.pushState(exposure)
+  }
+
+  // ── 武器：锁定 + 开火 ──────────────────────────────────────────────────
+  // 火控自动锁定机头前方最合适的一架；按住左键（或 L）连发。
+  // 弹道会算提前量，但只在 10° 内辅助 —— 偏太多就按机头方向直射，不替玩家转向。
+  updateWeapon (dt, warping) {
+    const s = this.ship
+    const w = this.weapon
+    w.cd = Math.max(0, w.cd - dt)
+    w.heat = Math.max(0, w.heat - dt * 0.30)   // 炮管自身的热，与船体热负荷分开
+    this.hitCd = Math.max(0, this.hitCd - dt)
+    this.dmgCd = Math.max(0, this.dmgCd - dt)
+
+    let target = null
+    let best = Math.cos(0.52)
+    const fwd = s.forward()
+    if (this.skirmish && this.skirmish.active) {
+      for (const f of this.skirmish.fighters) {
+        if (!f.alive) continue
+        const to = f.group.position.clone().sub(s.position)
+        const d = to.length()
+        if (d > 4200) continue
+        const dot = to.normalize().dot(fwd)
+        if (dot > best) { best = dot; target = f }
+      }
+    }
+    w.target = target
+    w.locked = !!target
+    w.dist = target ? target.group.position.distanceTo(s.position) : 0
+
+    w.fired = false
+    const firing = !warping && s.alive && (this.pointer.down || this.keys.has('KeyL'))
+    if (!firing) return
+
+    if (!this.skirmish || !this.skirmish.active) {
+      if (w.cd <= 0) {
+        w.cd = 2.2
+        this.alert('火控：附近没有目标 — 遇上交火再来', 'warn')
+      }
+      return
+    }
+    if (s.heat > 96 || w.heat > 0.985) {
+      if (w.cd <= 0) {
+        w.cd = 0.9
+        this.alert('炮管过热 — 松手降温', 'warn')
+      }
+      return
+    }
+    if (w.cd > 0) return
+
+    w.cd = 0.11
+    w.shots++
+    // 左右炮交替，炮口挂在机身前侧
+    const side = w.shots % 2 === 0 ? 1 : -1
+    const off = new THREE.Vector3(side * 1.5, -0.55, -6.5).applyQuaternion(s.root.quaternion)
+    const muzzle = s.position.clone().add(off)
+    let dir = fwd.clone()
+    if (target) {
+      const dist = target.group.position.distanceTo(muzzle)
+      const lead = target.vel.clone().multiplyScalar(dist / 6200)
+      const aim = target.group.position.clone().add(lead).sub(muzzle).normalize()
+      if (aim.dot(fwd) > Math.cos(0.18)) dir = aim
+    }
+    dir.x += (Math.random() - 0.5) * 0.006
+    dir.y += (Math.random() - 0.5) * 0.006
+    dir.z += (Math.random() - 0.5) * 0.006
+    dir.normalize()
+
+    this.skirmish.playerFire(muzzle, dir, 6200, 16)
+    w.heat = Math.min(1, w.heat + 0.042)
+    s.heat = Math.min(100, s.heat + 1.1)
+    this.shakeAmt = Math.max(this.shakeAmt, 0.06)
+    this.state.flash = Math.max(this.state.flash, 0.05)
+    this.audio.blip(740 + Math.random() * 140, 0.03, 'square', 0.028)
+    w.fired = true
+  }
+
+  // ── 岩石撞击 ──────────────────────────────────────────────────────────
+  // 陨石带不是布景：撞上去会掉结构、掉速度、烫船头。
+  updateCollision (dt) {
+    const s = this.ship
+    const a = this.asteroids
+    if (!a || !s.alive) return
+    const hit = a.collide(s.position, 3.4)
+    if (!hit) return
+
+    const speed = s.velocity.length()
+    s.position.addScaledVector(hit.normal, hit.depth + 0.5)
+    s.velocity.multiplyScalar(0.55)
+    if (speed < 16) return
+
+    const dmg = clamp((speed - 14) * 0.55, 2, 34)
+    s.hull = Math.max(1, s.hull - dmg)
+    s.heat = Math.min(100, s.heat + dmg * 0.35)
+    this.shake(0.35 + Math.min(0.9, dmg * 0.028), 0.8)
+    this.flash(0.18)
+    if (this.hitCd <= 0) {
+      this.hitCd = 1.2
+      this.audio.alarm()
+      this.alert(`撞击岩石 — 结构 ${Math.round(s.hull)}%`, 'danger')
+    }
   }
 
   updateCamera (dt, exposure) {
@@ -1323,6 +1475,14 @@ export class Game {
 
     // 交火标记（第三方空战的中心）
     st.skirmish = this.skirmish ? this.skirmish.snapshot(s.position) : { active: false }
+    st.weapon = {
+      locked: this.weapon.locked,
+      dist: this.weapon.dist / 1000,
+      shots: this.weapon.shots,
+      salvage: this.salvageCount,
+      heat: this.weapon.heat * 100,
+      hasSkirmish: !!(this.skirmish && this.skirmish.active)
+    }
     if (st.skirmish.active) {
       const p = this.skirmish.center
       const v = p.clone().project(this.camera)

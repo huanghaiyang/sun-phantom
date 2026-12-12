@@ -378,6 +378,33 @@ export class AsteroidField {
     this.rocks.instanceMatrix.needsUpdate = true
   }
 
+  // ── 撞击检测 ──────────────────────────────────────────────────────────
+  // 只对"贴身碎石"判定：带里的点云是纯视觉，岩石实例数量太多且远处不该有碰撞。
+  // 返回穿透深度与外推法线，交给 Game 推出去。
+  collide (pos, radius = 3.4) {
+    if (!this._localRocks || !this._localRocks.length) return null
+    let best = null
+    for (const r of this._localRocks) {
+      const dx = pos.x - r.pos.x
+      const dy = pos.y - r.pos.y
+      const dz = pos.z - r.pos.z
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      const rr = r.scale * 0.92 + radius
+      if (d >= rr) continue
+      const depth = rr - d
+      if (best && depth <= best.depth) continue
+      const inv = d > 1e-4 ? 1 / d : 0
+      best = {
+        rock: r,
+        depth,
+        normal: d > 1e-4
+          ? new THREE.Vector3(dx * inv, dy * inv, dz * inv)
+          : new THREE.Vector3(0, 1, 0)
+      }
+    }
+    return best
+  }
+
   // ── 富矿 ──────────────────────────────────────────────────────────────
   buildDeposits () {
     const geo = new THREE.IcosahedronGeometry(1, 1)
