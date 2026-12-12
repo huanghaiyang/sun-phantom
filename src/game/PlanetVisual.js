@@ -298,13 +298,36 @@ const RING_FRAG = /* glsl */`
   varying vec3 vN;
   varying vec3 vWP;
 
+  float hash12 (vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+  float vnoise (vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash12(i), hash12(i + vec2(1, 0)), f.x),
+      mix(hash12(i + vec2(0, 1)), hash12(i + vec2(1, 1)), f.x),
+      f.y
+    );
+  }
+
   void main () {
+    float ang = vUv.y;                       // 0..1 绕行星一圈
     vec4 t = texture2D(uMap, vec2(vUv.x, 0.5));
     float a = t.a * uOpacity;
     if (a < 0.004) discard;
+
     vec3 N = normalize(vN);
     vec3 L = normalize(uSunDir);
     vec3 V = normalize(cameraPosition - vWP);
+
+    // 颗粒密度：细碎环缝 + 沿着方位角的稀薄条带（真实环里的"辐条"），
+    // 让整片环不再是几张纯色同心圆，而是由无数颗粒叠出来的。
+    float g1 = vnoise(vec2(vUv.x * 420.0, ang * 18.0));
+    float g2 = vnoise(vec2(vUv.x * 700.0, ang * 30.0));
+    float spoke = 0.88 + 0.12 * vnoise(vec2(ang * 36.0, vUv.x * 3.0));
+    a *= (0.74 + g1 * 0.38) * (0.88 + g2 * 0.18) * spoke;
 
     // 行星在环上的投影：沿朝太阳方向做一次球体相交，命中就压暗
     float sh = 1.0;
@@ -312,19 +335,109 @@ const RING_FRAG = /* glsl */`
       vec3 oc = vWP - uPlanetCenter;
       float tt = -dot(oc, L);
       float d = length(cross(oc, L));
-      if (tt > 0.0) sh = mix(0.07, 1.0, smoothstep(uPlanetR * 0.86, uPlanetR * 1.10, d));
+      if (tt > 0.0) sh = mix(0.06, 1.0, smoothstep(uPlanetR * 0.86, uPlanetR * 1.12, d));
     }
 
-    float lit = (0.30 + 0.80 * abs(dot(N, L))) * sh;
-    // 环粒子的前向散射：逆光看过去，环会亮成一条细带
+    // 掠射角：正对看时环偏"透"，近乎侧看时粒子叠得更密、更亮（真实环的观感）
+    float face = abs(dot(N, V));
+    float dens = mix(1.22, 0.86, face);
+
+    float lit = (0.42 + 0.72 * abs(dot(N, L))) * sh * dens;
     float fwd = pow(max(dot(-V, L), 0.0), 5.0);
-    vec3 col = t.rgb * (lit + fwd * 0.55 * sh);
-    gl_FragColor = vec4(col, a);
+    vec3 col = t.rgb * (lit + fwd * 0.6 * sh) * (0.94 + g2 * 0.12);
+    // 环的内外边缘各带一点冷/暖偏移：冰环偏蓝，尘埃环偏金
+    col *= mix(vec3(0.96, 1.0, 1.06), vec3(1.06, 0.99, 0.90), smoothstep(0.10, 0.85, vUv.x));
+    col *= 0.86;
+    gl_FragColor = vec4(col, clamp(a, 0.0, 0.97));
     #include <colorspace_fragment>
   }
 `
 
-export function createRing (inner, outer, texture, { opacity = 0.85, planetRadius = 0 } = {}) {
+// 环颗粒：几千个点把"环是一层平面"变成"环是无数碎块/冰粒"。
+// 只在环附近可见（包围球让 three 自己剔除），几乎没有开销。
+const RING_P_VERT = /* glsl */`
+  attribute float aSize;
+  attribute vec3 aColor;
+  varying vec3 vColor;
+  varying float vFade;
+  uniform float uPixel;
+  void main () {
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    vColor = aColor;
+    float d = -mv.z;
+    gl_PointSize = clamp(aSize * uPixel / max(d, 1.0), 1.0, 5.0);
+    vFade = smoothstep(0.0, 40.0, d) * (1.0 - smoothstep(2400.0, 5200.0, d));
+    gl_Position = projectionMatrix * mv;
+  }
+`
+const RING_P_FRAG = /* glsl */`
+  precision highp float;
+  uniform vec3 uSunDir;
+  uniform float uOpacity;
+  varying vec3 vColor;
+  varying float vFade;
+  void main () {
+    vec2 q = gl_PointCoord - 0.5;
+    float r = length(q);
+    if (r > 0.5) discard;
+    float a = smoothstep(0.5, 0.12, r) * vFade * uOpacity;
+    if (a < 0.01) discard;
+    gl_FragColor = vec4(vColor, a);
+    #include <colorspace_fragment>
+  }
+`
+
+function ringParticles (inner, outer, count = 9000) {
+  const pos = new Float32Array(count * 3)
+  const col = new Float32Array(count * 3)
+  const siz = new Float32Array(count)
+  const ice = new THREE.Color(0xdfeaff)
+  const rock = new THREE.Color(0x9a8b7c)
+  const dust = new THREE.Color(0xd8c49c)
+  const c = new THREE.Color()
+  const rand = () => Math.random()
+  let n = 0
+  let guard = 0
+  while (n < count && guard < count * 8) {
+    guard++
+    const f = rand()
+    const r = inner + (outer - inner) * f
+    // 用与径向贴图一致的粗略光学厚度做拒绝采样：缝里的粒子自然就少了
+    let dens = 0
+    if (f < 0.06) dens = 0.08
+    else if (f < 0.24) dens = 0.10 + (f - 0.06) / 0.18 * 0.34
+    else if (f < 0.58) dens = 0.58 + (f - 0.24) / 0.34 * 0.39
+    else if (f < 0.64) dens = 0.04
+    else if (f < 0.90) dens = 0.64 - (f - 0.64) / 0.26 * 0.36
+    else dens = 0.16 * (1 - (f - 0.9) / 0.1)
+    if (rand() > dens) continue
+    const ang = rand() * Math.PI * 2
+    const jitter = (rand() - 0.5) * (outer - inner) * 0.006
+    pos[n * 3] = Math.cos(ang) * r
+    pos[n * 3 + 1] = Math.sin(ang) * r
+    pos[n * 3 + 2] = jitter
+    // 成分：主冰环偏白蓝，C/外缘偏尘埃金，A 环偏岩灰
+    const icy = f > 0.24 && f < 0.58 ? 0.85 : (f > 0.64 && f < 0.9 ? 0.45 : 0.1)
+    const t = rand()
+    c.copy(dust).lerp(ice, icy)
+    if (t > 0.72) c.lerp(rock, 0.55 * (1 - icy))
+    c.multiplyScalar(0.55 + rand() * 0.38)
+    col[n * 3] = c.r
+    col[n * 3 + 1] = c.g
+    col[n * 3 + 2] = c.b
+    siz[n] = 1.9 + Math.pow(rand(), 2.2) * 6.5
+    n++
+  }
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+  geo.setAttribute('aColor', new THREE.BufferAttribute(col, 3))
+  geo.setAttribute('aSize', new THREE.BufferAttribute(siz, 1))
+  geo.setDrawRange(0, n)
+  geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), outer * 1.02)
+  return geo
+}
+
+export function createRing (inner, outer, texture, { opacity = 0.85, planetRadius = 0, particles = true } = {}) {
   const geo = new THREE.RingGeometry(inner, outer, 220, 4)
   const pos = geo.attributes.position
   const uv = geo.attributes.uv
@@ -332,7 +445,8 @@ export function createRing (inner, outer, texture, { opacity = 0.85, planetRadiu
   for (let i = 0; i < pos.count; i++) {
     v.fromBufferAttribute(pos, i)
     const r = Math.hypot(v.x, v.y)
-    uv.setXY(i, (r - inner) / (outer - inner), 0.5)
+    const ang = Math.atan2(v.y, v.x) / (Math.PI * 2) + 0.5
+    uv.setXY(i, (r - inner) / (outer - inner), ang)
   }
   const mat = new THREE.ShaderMaterial({
     uniforms: {
@@ -351,8 +465,32 @@ export function createRing (inner, outer, texture, { opacity = 0.85, planetRadiu
   const mesh = new THREE.Mesh(geo, mat)
   mesh.rotation.x = -Math.PI / 2
   mesh.renderOrder = 3
+
+  if (particles) {
+    const count = Math.round(clampNum((outer - inner) * 1.2, 2200, 6000))
+    const pg = ringParticles(inner, outer, count)
+    const pm = new THREE.ShaderMaterial({
+      uniforms: {
+        uSunDir: { value: new THREE.Vector3(1, 0, 0) },
+        uOpacity: { value: Math.min(0.85, opacity + 0.05) },
+        uPixel: { value: Math.max(90, outer * 0.5) }
+      },
+      vertexShader: RING_P_VERT,
+      fragmentShader: RING_P_FRAG,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending
+    })
+    const pts = new THREE.Points(pg, pm)
+    pts.renderOrder = 4
+    pts.frustumCulled = true
+    mesh.add(pts)
+    mesh.userData.particles = pts
+  }
   return mesh
 }
+
+const clampNum = (v, a, b) => (v < a ? a : v > b ? b : v)
 
 /** 行星外晕：一张"环状"径向贴图贴在球心，球把中心挡住，只剩球轮廓外的一圈柔光。
  *  这是"球体浸在气体里"的最强视觉信号——没有它，再好的明暗也像一颗贴纸。

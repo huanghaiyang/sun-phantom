@@ -638,32 +638,66 @@ function makeIceGiant ({ w = 512, h = 256, palette, bandFreq = 5, spot = null, s
 // ───────────────────────────── 土星环 ─────────────────────────────
 
 function makeRingTexture () {
-  const w = 1024
+  const w = 2048
   const h = 4
   const canvas = makeCanvas(w, h)
   const ctx = canvas.getContext('2d')
   const img = ctx.createImageData(w, h)
   const d = img.data
+  // 环的成分分区（按半径比例）：内侧 C 环尘埃 / B 环水冰 / 卡西尼缝 / A 环冰岩混合 / F 环细尘
+  // 每个区段给出基色 —— 冰偏冷白，岩偏暖灰褐，尘埃偏淡金，这样近看能分辨出"这一段是冰，那一段是碎石"
+  const zones = [
+    { to: 0.06, col: [176, 168, 156], kind: 0.0 },   // 尘埃
+    { to: 0.24, col: [214, 206, 196], kind: 0.35 },
+    { to: 0.58, col: [246, 248, 255], kind: 1.0 },   // 主冰环
+    { to: 0.64, col: [120, 116, 112], kind: 0.2 },   // 卡西尼缝
+    { to: 0.90, col: [226, 218, 204], kind: 0.6 },   // 冰岩混合
+    { to: 1.00, col: [196, 184, 168], kind: 0.1 }    // 外缘细尘
+  ]
+  const zoneAt = (r) => {
+    let prev = 0
+    for (let k = 0; k < zones.length; k++) {
+      if (r < zones[k].to) {
+        return { z: zones[k], a: prev, b: zones[k].to }
+      }
+      prev = zones[k].to
+    }
+    return { z: zones[zones.length - 1], a: prev, b: 1 }
+  }
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const r = x / (w - 1)
-      // 环的主要分区：C 环稀薄 / B 环最亮 / 卡西尼缝 / A 环
+      const { z, a: zs, b: ze } = zoneAt(r)
+      const local = (r - zs) / Math.max(1e-4, ze - zs)
+
+      // 光学厚度：主冰环最厚，缝里几乎为零
       let a = 0
-      let col = [232, 220, 196]
-      if (r < 0.06) a = 0.05
-      else if (r < 0.24) a = mix(0.10, 0.42, smoothstep(0.06, 0.24, r))
-      else if (r < 0.58) a = mix(0.55, 0.95, smoothstep(0.24, 0.50, r))
-      else if (r < 0.64) a = 0.04          // 卡西尼缝
-      else if (r < 0.90) a = mix(0.62, 0.30, smoothstep(0.64, 0.90, r))
-      else a = mix(0.18, 0.02, smoothstep(0.90, 1.0, r))
-      // 细密环缝与亮度起伏
+      if (r < 0.06) a = 0.06
+      else if (r < 0.24) a = mix(0.10, 0.44, smoothstep(0.06, 0.24, r))
+      else if (r < 0.58) a = mix(0.58, 0.97, smoothstep(0.24, 0.50, r))
+      else if (r < 0.64) a = 0.03
+      else if (r < 0.90) a = mix(0.64, 0.28, smoothstep(0.64, 0.90, r))
+      else a = mix(0.16, 0.015, smoothstep(0.90, 1.0, r))
+
+      // 细密环缝：低频起伏 + 高频密集的窄缝（真实环里有成千上万条）
       const n = noise2(r * 220, 0.5) * 0.5 + noise2(r * 900, 3.5) * 0.5
-      a *= 0.55 + n * 0.75
-      if (r > 0.60 && r < 0.66) a *= 0.15
-      col = [
-        232 + n * 18,
-        220 + n * 16,
-        196 + n * 14
+      a *= 0.55 + n * 0.78
+      const fine = noise2(r * 5200, 11.3)
+      a *= 0.80 + fine * 0.42
+      if (r > 0.60 && r < 0.66) a *= 0.14
+      // 恩克缝：A 环里的一条窄黑带
+      if (r > 0.845 && r < 0.856) a *= 0.10
+      // 内缘和外缘羽化，避免一刀切的硬边
+      a *= smoothstep(0.0, 0.012, r) * (1.0 - smoothstep(0.985, 1.0, r))
+
+      // 冰 / 岩 / 尘的混合：用同一套噪声决定颗粒成分，让同一环带内也有斑块
+      const grain = noise2(r * 3200, 7.7)
+      const dusty = 1.0 - z.kind
+      const icy = z.kind * clamp01(grain * 1.6 - 0.2)
+      const col = [
+        z.col[0] * (0.86 + grain * 0.3) * (0.72 + icy * 0.36) + 34 * dusty,
+        z.col[1] * (0.86 + grain * 0.3) * (0.74 + icy * 0.30) + 26 * dusty,
+        z.col[2] * (0.86 + grain * 0.3) * (0.80 + icy * 0.22)
       ]
       const i = (y * w + x) * 4
       d[i] = col[0]

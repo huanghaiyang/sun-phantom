@@ -27,6 +27,10 @@ function glowTexture () {
   return _glowTex
 }
 
+// 开发者模式的推进增益（无限推进：燃料不算、加速度与极速放大）
+const DEV_ACCEL_GAIN = 3.2
+const DEV_SPEED_GAIN = 6.0
+
 export class Ship {
   constructor (scene, renderer) {
     this.root = new THREE.Group()
@@ -45,6 +49,7 @@ export class Ship {
     this.assist = true
     this.boosting = false
     this.cruise = false
+    this.dev = false
     this.alive = true
     this.time = 0
     this.rcsPulse = 0
@@ -405,13 +410,16 @@ export class Ship {
     const fwd = this.forward()
     const thr = input.brake ? 0 : this.throttle
     let accel = 0
-    if (thr > 0.01 && this.fuel > 0) {
+    if (thr > 0.01 && (this.fuel > 0 || this.dev)) {
       accel = this.cruise
         ? CRUISE_ACCEL * (0.22 + 0.78 * thr) + (this.boosting ? 260 : 0)
         : MAX_ACCEL * thr + (this.boosting ? BOOST_ACCEL : 0)
-      this.fuel = Math.max(0, this.fuel - (
-        0.55 + thr * 1.5 + (this.boosting ? 2.2 : 0) + (this.cruise ? CRUISE_FUEL * thr : 0)
-      ) * dt)
+      if (this.dev) accel *= DEV_ACCEL_GAIN
+      if (!this.dev) {
+        this.fuel = Math.max(0, this.fuel - (
+          0.55 + thr * 1.5 + (this.boosting ? 2.2 : 0) + (this.cruise ? CRUISE_FUEL * thr : 0)
+        ) * dt)
+      }
     }
     if (accel > 0) this.velocity.addScaledVector(fwd, accel * dt)
 
@@ -420,7 +428,7 @@ export class Ship {
       const sp = this.velocity.length()
       if (sp > 0.5) {
         this.velocity.addScaledVector(this.velocity.clone().normalize(), -Math.min(RCS_ACCEL * dt, sp))
-        this.fuel = Math.max(0, this.fuel - dt * 1.6)
+        if (!this.dev) this.fuel = Math.max(0, this.fuel - dt * 1.6)
         this.rcsPulse = 1
       }
     }
@@ -445,7 +453,7 @@ export class Ship {
     }
 
     // 限速：巡航档更高；退出巡航后由"星际介质阻尼"平滑降到常规极速
-    const vmax = this.cruise ? CRUISE_MAX_SPEED : MAX_SPEED
+    const vmax = (this.cruise ? CRUISE_MAX_SPEED : MAX_SPEED) * (this.dev ? DEV_SPEED_GAIN : 1)
     const sp = this.velocity.length()
     if (sp > vmax) this.velocity.setLength(Math.max(vmax, sp - 1500 * dt))
     this.position.addScaledVector(this.velocity, dt)
@@ -461,6 +469,14 @@ export class Ship {
 
     if (phan > 0.15) this.radiation = Math.min(100, this.radiation + phan * dt * 1.1)
     else this.radiation = Math.max(0, this.radiation - dt * 0.35)
+
+    // 开发者模式：燃料/结构/热负荷全部锁死，方便测试与观光
+    if (this.dev) {
+      this.fuel = MAX_FUEL
+      this.hull = 100
+      this.heat = Math.min(this.heat, 30)
+      this.radiation = 0
+    }
 
     this.hull = clamp(this.hull, 0, 100)
     if (this.hull <= 0) this.alive = false

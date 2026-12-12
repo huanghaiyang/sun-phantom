@@ -8,17 +8,20 @@ import {
 
 /**
  * 视觉半径：真实比例下地球只有 1.3 个世界单位（比飞船还小），
- * 这里按"行星层级"做压缩放大，既保留大小关系，又能让玩家贴近后看清地表。
+ * 这里以「地球 = 1」的真实半径比做基准，只对气态巨行星做压缩：
+ *   水星 .383 / 金星 .949 / 地球 1 / 火星 .532 / 木星 3.7 / 土星 3.13 / 天王星 1.43 / 海王星 1.4
+ * 岩质行星保持真实相对大小，气态行星按 1/3 压缩（否则木星会吞掉自己的轨道）。
+ * 地球从 128 提到 300：飞船（约 6.5 单位）对地球直径从 1:39 变成 1:92，贴近时行星才真的"压"下来。
  */
 const VISUAL_RADIUS = {
-  mercury: 58,
-  venus: 118,
-  earth: 128,
-  mars: 84,
-  jupiter: 520,
-  saturn: 452,
-  uranus: 250,
-  neptune: 240
+  mercury: 115,
+  venus: 285,
+  earth: 300,
+  mars: 160,
+  jupiter: 1110,
+  saturn: 940,
+  uranus: 430,
+  neptune: 420
 }
 
 const AXIAL_TILT = {
@@ -45,10 +48,10 @@ const ATMO = {
 
 /** 表面细节噪声的采样尺度（物体空间），气态行星按纬向压扁做出条纹 */
 const DETAIL = {
-  mercury: { scale: [0.32, 0.32, 0.32], gain: 0.20, bump: 0.9 },
-  venus: { scale: [0.06, 0.24, 0.06], gain: 0.06, bump: 0.0 },
-  earth: { scale: [0.26, 0.26, 0.26], gain: 0.30, bump: 1.6 },
-  mars: { scale: [0.24, 0.24, 0.24], gain: 0.15, bump: 1.0 },
+  mercury: { scale: [0.32, 0.32, 0.32], gain: 0.34, bump: 1.5 },
+  venus: { scale: [0.06, 0.24, 0.06], gain: 0.08, bump: 0.0 },
+  earth: { scale: [0.26, 0.26, 0.26], gain: 0.52, bump: 2.3 },
+  mars: { scale: [0.24, 0.24, 0.24], gain: 0.28, bump: 1.6 },
   jupiter: { scale: [0.03, 0.18, 0.03], gain: 0.0, bump: 0.0 },
   saturn: { scale: [0.025, 0.16, 0.025], gain: 0.0, bump: 0.0 },
   uranus: { scale: [0.02, 0.09, 0.02], gain: 0.0, bump: 0.0 },

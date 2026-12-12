@@ -136,8 +136,10 @@ const warpVeil = computed(() => {
         <div class="bar"><div class="bar-fill fuel" :style="{ width: (s.throttle * 100) + '%' }"></div></div>
       </div>
       <div class="gauge">
-        <div class="gauge-head"><span>推进剂 FUEL</span><span class="gauge-val">{{ Math.round(s.fuel) }}%</span></div>
-        <div class="bar"><div class="bar-fill fuel" :style="{ width: s.fuel + '%', opacity: s.fuel < 16 ? 0.45 : 1 }"></div></div>
+        <div class="gauge-head"><span>推进剂 FUEL</span>
+          <span class="gauge-val" :style="s.dev ? { color: '#7dffb0' } : null">{{ s.dev ? '∞' : Math.round(s.fuel) + '%' }}</span>
+        </div>
+        <div class="bar"><div class="bar-fill fuel" :style="{ width: (s.dev ? 100 : s.fuel) + '%', opacity: (!s.dev && s.fuel < 16) ? 0.45 : 1 }"></div></div>
       </div>
       <div class="gauge" v-if="s.mining">
         <div class="gauge-head">
@@ -159,7 +161,9 @@ const warpVeil = computed(() => {
 
     <!-- 右下：船况 -->
     <div class="hud-right hud-panel">
-      <div class="label">船体状态 / SYSTEMS</div>
+      <div class="label">船体状态 / SYSTEMS
+        <span v-if="s.dev" style="color:#7dffb0; border:1px solid rgba(125,255,176,.5); padding:0 5px; margin-left:6px; font-size:10px;">DEV · 无限推进</span>
+      </div>
       <div class="gauge">
         <div class="gauge-head"><span>结构 HULL</span><span class="gauge-val">{{ hullPct.toFixed(0) }}%</span></div>
         <div class="bar"><div class="bar-fill hull" :style="{ width: hullPct + '%' }"></div></div>
@@ -250,6 +254,7 @@ const warpVeil = computed(() => {
       <span><b>X</b>反推</span>
       <span><b>F</b>姿态辅助</span>
       <span><b>TAB</b>视角</span>
+      <span><b>G</b>开发者模式</span>
     </div>
 
     <div class="lock-hint" v-if="!s.locked">

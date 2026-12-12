@@ -69,6 +69,8 @@ export class Game {
     this.hitCd = 0          // 撞击 / 中弹提示的节流
     this.dmgCd = 0          // 中弹无敌帧
     this.salvageCount = 0
+    // 开发者模式（G 键）：无限推进 / 无限燃料 / 免伤 / 跃迁免费
+    this.dev = false
 
     this.setupRenderer()
     this.setupScene()
@@ -173,6 +175,11 @@ export class Game {
       onPlayerHit: (dmg) => {
         const s = this.ship
         if (!s.alive) return
+        if (s.dev) {
+          this.shake(0.16, 0.25)
+          this.flash(0.08)
+          return
+        }
         // 0.22s 命中无敌帧：一轮连射只吃一两发，否则四机围殴两秒就完
         if (this.dmgCd > 0) return
         this.dmgCd = 0.22
@@ -245,6 +252,8 @@ export class Game {
       if (e.code === 'KeyM' && !e.repeat) this.toggleMap()
       // H：锁航向 / 再按一次解除；星图上点恒星也能设航向
       if (e.code === 'KeyH' && !e.repeat) this.lockHeadingFromAim()
+      // G：开发者模式（无限推进 / 无限燃料 / 免伤），调试与观光用
+      if (e.code === 'KeyG' && !e.repeat) this.toggleDevMode()
       // Q/E：按下瞬间排一次定角横滚（约 13°，与姿态辅助/陀螺故障状态无关），
       // 按住才是慢速连续横滚。定角部分由 rollBurst 在几十毫秒内平滑转完。
       if (e.code === 'KeyQ' && !e.repeat) this.rollBurst = clamp(this.rollBurst - 0.23, -0.7, 0.7)
@@ -378,7 +387,7 @@ export class Game {
 
   toggleCruise () {
     const s = this.ship
-    if (!s.cruise && s.fuel < 4) {
+    if (!s.cruise && s.fuel < 4 && !s.dev) {
       this.alert('推进剂不足 — 无法进入巡航', 'warn')
       return
     }
@@ -387,6 +396,25 @@ export class Game {
     this.state.cruise = s.cruise
     this.audio.blip(s.cruise ? 880 : 420, 0.12, 'sine', 0.09)
     this.alert(s.cruise ? '巡航推进已接通 — 极速 2600 单位/秒' : '巡航推进关闭 — 惯性滑行', 'info')
+  }
+
+  /** 开发者模式：无限推进（燃料不消耗、推重与极速放大）、免伤、跃迁免燃料。
+   *  G 键切换，HUD 右上角常驻指示。 */
+  toggleDevMode () {
+    this.dev = !this.dev
+    this.ship.dev = this.dev
+    this.state.dev = this.dev
+    if (this.dev) {
+      this.ship.fuel = MAX_FUEL
+      this.ship.hull = 100
+    }
+    this.audio.blip(this.dev ? 1040 : 300, 0.14, 'square', 0.07)
+    this.alert(
+      this.dev
+        ? '开发者模式：开 — 无限推进 / 无限燃料 / 免伤 / 跃迁免费'
+        : '开发者模式：关 — 恢复常规物理与消耗',
+      this.dev ? 'info' : 'warn'
+    )
   }
 
   toggleMap () {
@@ -747,7 +775,7 @@ export class Game {
 
     const holding = this.keys.has('Space')
     if (!holding) w.needsRelease = false
-    const canWarp = !this.state.finished && this.ship.fuel >= WARP_FUEL_COST
+    const canWarp = !this.state.finished && (this.ship.dev || this.ship.fuel >= WARP_FUEL_COST)
 
     if (w.phase === 'idle') {
       w.charge = Math.max(0, w.charge - dt * 2.4)
@@ -823,7 +851,7 @@ export class Game {
     const maxR = GALAXY_RADIUS * 1.08
     if (s.position.length() > maxR) s.position.setLength(maxR)
     s.velocity.copy(fwd).multiplyScalar(s.cruise ? 1300 : 160)
-    s.fuel = Math.max(0, s.fuel - WARP_FUEL_COST)
+    s.fuel = s.dev ? MAX_FUEL : Math.max(0, s.fuel - WARP_FUEL_COST)
 
     this.state.flash = 1
     this.state.jumps = (this.state.jumps || 0) + 1
@@ -1299,6 +1327,13 @@ export class Game {
     const hit = a.collide(s.position, 3.4)
     if (!hit) return
 
+    if (s.dev) {
+      // 开发者模式：仍然被推开，但不掉结构
+      s.position.addScaledVector(hit.normal, hit.depth + 0.5)
+      s.velocity.multiplyScalar(0.85)
+      return
+    }
+
     const speed = s.velocity.length()
     s.position.addScaledVector(hit.normal, hit.depth + 0.5)
     s.velocity.multiplyScalar(0.55)
@@ -1386,6 +1421,7 @@ export class Game {
     st.phantomDist = this.phantom ? this.phantom.dist / AU : 0
     st.cme = exposure
     st.cruise = s.cruise
+    st.dev = this.dev
     st.jumps = this.state.jumps || 0
     st.visited = this.galaxy.visited.size
     st.totalStars = this.galaxy.stars.length
@@ -1426,7 +1462,7 @@ export class Game {
       targetRealLy: wState.target ? wState.target.ly : 0,
       targetLy: wState.target ? worldToLy(wState.target.pos.distanceTo(s.position)) : 0,
       range: worldToLy(WARP_RANGE),
-      ready: this.ship.fuel >= WARP_FUEL_COST
+      ready: this.ship.dev || this.ship.fuel >= WARP_FUEL_COST
     }
 
     // 速度矢量投影

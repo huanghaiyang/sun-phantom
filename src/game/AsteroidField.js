@@ -49,14 +49,60 @@ function glowTexture (hex) {
 }
 
 // 岩石材质：没有场景灯也能看清 —— 自带一点半球环境光 + 恒星方向的主光 + 边缘冷光
+// 形状：基础球只在 CPU 上做一次"粗凿"，真正的不规则靠着色器里的逐实例噪声位移，
+// 每块石头的 seed 不同 → 140 块没有两块重样；法线在片元里用屏幕导数取面法线，得到硬棱面。
 const ROCK_VERT = /* glsl */`
+  attribute float aSeed;
   varying vec3 vN;
   varying vec3 vW;
+  varying vec3 vObj;
   varying float vShade;
+  varying float vSeed;
+
+  float hash31 (vec3 p) {
+    return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453123);
+  }
+  float vnoise (vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    return mix(
+      mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+      mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y),
+      f.z
+    );
+  }
+
   void main () {
     vec3 p = position;
+    float seed = 0.0;
     #ifdef USE_INSTANCING
-      vec4 ip = instanceMatrix * vec4(p, 1.0);
+      seed = aSeed;
+    #endif
+    vec3 dir = normalize(p + 1e-6);
+    // 大块起伏（棱、脊）+ 中频碎面 + 高频麻点
+    float n1 = vnoise(dir * 1.9 + seed * 13.7);
+    float n2 = vnoise(dir * 4.6 + seed * 27.3);
+    float n3 = vnoise(dir * 11.0 + seed * 41.1);
+    float disp = (n1 - 0.5) * 0.34 + (n2 - 0.5) * 0.11 + (n3 - 0.5) * 0.035;
+    // 压掉一部分球面：让碎块有"崩掉一角"的断面
+    float bite = smoothstep(0.55, 0.95, dot(dir, normalize(vec3(
+      fract(seed * 7.13) - 0.5, fract(seed * 3.71) - 0.5, fract(seed * 5.37) - 0.5
+    ) + vec3(0.001))));
+    disp -= bite * 0.14;
+    vec3 dp = p + dir * disp;
+    vObj = dp;
+
+    #ifdef USE_INSTANCING
+      vec4 ip = instanceMatrix * vec4(dp, 1.0);
       mat3 im = mat3(instanceMatrix);
       vN = normalize(mat3(modelMatrix) * im * normal);
       vW = (modelMatrix * ip).xyz;
@@ -64,9 +110,10 @@ const ROCK_VERT = /* glsl */`
       vShade = 0.84 + 0.32 * fract(dot(instanceMatrix[3].xyz, vec3(0.013, 0.017, 0.019)));
     #else
       vN = normalize(mat3(modelMatrix) * normal);
-      vW = (modelMatrix * vec4(p, 1.0)).xyz;
+      vW = (modelMatrix * vec4(dp, 1.0)).xyz;
       vShade = 1.0;
     #endif
+    vSeed = seed;
     gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
   }
 `
@@ -80,15 +127,45 @@ const ROCK_FRAG = /* glsl */`
   uniform float uGlowGain;
   varying vec3 vN;
   varying vec3 vW;
+  varying vec3 vObj;
   varying float vShade;
+  varying float vSeed;
+
+  float hash31 (vec3 p) {
+    return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453123);
+  }
+  float vnoise (vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(mix(hash31(i), hash31(i + vec3(1,0,0)), f.x), mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), f.x), f.y),
+      mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), f.x), mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x), f.y),
+      f.z
+    );
+  }
 
   void main () {
+    // 几何法线（位移是低频的，直接沿用球面法线再做一次边缘强化即可，避免面片感）
     vec3 N = normalize(vN);
     vec3 V = normalize(cameraPosition - vW);
     float ndl = max(dot(N, uLightDir), 0.0);
     float wrap = 0.16 + 0.84 * pow(ndl, 0.85);
-    float rim = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.4);
-    vec3 col = uColor * vShade * (0.11 + wrap * uLightColor);
+    float rim = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.6);
+
+    // 矿物斑驳：铁锈/玄武岩/冰砾三种基色按噪声混合
+    float m1 = vnoise(vObj * 1.6 + vSeed * 9.1);
+    float m2 = vnoise(vObj * 4.2 + vSeed * 3.3);
+    vec3 rock = uColor * (0.86 + m1 * 0.24);
+    vec3 rust = vec3(0.38, 0.30, 0.25);
+    vec3 ice = vec3(0.60, 0.67, 0.74);
+    rock = mix(rock, rust, smoothstep(0.54, 0.95, m1) * 0.30);
+    rock = mix(rock, ice, smoothstep(0.60, 0.97, m2) * 0.26);
+
+    float crater = smoothstep(0.58, 0.98, vnoise(vObj * 7.0 + vSeed * 5.7));
+    rock *= 0.88 + crater * 0.20;
+
+    vec3 col = rock * vShade * (0.11 + wrap * uLightColor);
     col += uGlow * uGlowGain * (0.25 + rim * 1.5);
     gl_FragColor = vec4(col, 1.0);
     #include <colorspace_fragment>
@@ -271,29 +348,33 @@ export class AsteroidField {
 
   // ── 近景岩石（InstancedMesh，只渲染最近的一条带）─────────────────────
   buildRocks () {
-    const geo = new THREE.IcosahedronGeometry(1, 1)
-    // 把球顶随机拉扁一点，看起来像碎块而不是球
-    const p = geo.attributes.position
-    const rand = mulberry32(9137)
-    for (let i = 0; i < p.count; i++) {
-      const f = 0.72 + rand() * 0.6
-      p.setXYZ(i, p.getX(i) * f, p.getY(i) * (0.6 + rand() * 0.8), p.getZ(i) * f)
-    }
+    // 二级细分：够多的顶点才能让着色器里的位移长出棱和脊；只做一份几何体，
+    // 具体形状由每个实例的 aSeed 决定（同一个球，140 种碎块）。
+    // 注意：IcosahedronGeometry 是非索引几何（每个三角形独立顶点），
+    // 任何"逐顶点随机"都会把网格拆成互不相连的碎片 —— 形状只能靠着色器里的位置相关噪声。
+    const geo = new THREE.IcosahedronGeometry(1, 3)
     geo.computeVertexNormals()
+
+    this.maxRocks = 140
+    this._seeds = new Float32Array(this.maxRocks)
+    const seedAttr = new THREE.InstancedBufferAttribute(this._seeds, 1)
+    seedAttr.setUsage(THREE.DynamicDrawUsage)
+    geo.setAttribute('aSeed', seedAttr)
 
     this.rockMat = new THREE.ShaderMaterial({
       uniforms: {
-        uColor: { value: new THREE.Color(0x8b8172) },
+        uColor: { value: new THREE.Color(0x82796d) },
         uLightDir: { value: new THREE.Vector3(1, 0.4, 0.2).normalize() },
         uLightColor: { value: new THREE.Color(0xffe8c8) },
         uGlow: { value: new THREE.Color(0x2a3d50) },
         uGlowGain: { value: 0.35 }
       },
       vertexShader: ROCK_VERT,
-      fragmentShader: ROCK_FRAG
+      fragmentShader: ROCK_FRAG,
+      side: THREE.DoubleSide
     })
 
-    this.rocks = new THREE.InstancedMesh(geo, this.rockMat, 140)
+    this.rocks = new THREE.InstancedMesh(geo, this.rockMat, this.maxRocks)
     this.rocks.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
     this.rocks.frustumCulled = false
     this.rocks.count = 0
@@ -363,19 +444,23 @@ export class AsteroidField {
       this._s.setScalar(r.s * (0.6 + near * 0.8))
       this._m.compose(this._v, this._q, this._s)
       this.rocks.setMatrixAt(i, this._m)
+      this._seeds[i] = r.seed !== undefined ? r.seed : (r.seed = Math.random() * 100)
     }
 
     // 贴身碎石接在后面
     let total = n
-    for (let i = 0; i < this._localRocks.length && total < 140; i++) {
+    for (let i = 0; i < this._localRocks.length && total < this.maxRocks; i++) {
       const r = this._localRocks[i]
       this._q.setFromEuler(r.rot)
       this._s.setScalar(r.scale)
       this._m.compose(r.pos, this._q, this._s)
-      this.rocks.setMatrixAt(total++, this._m)
+      this.rocks.setMatrixAt(total, this._m)
+      this._seeds[total] = r.seed !== undefined ? r.seed : (r.seed = Math.random() * 100)
+      total++
     }
     this.rocks.count = total
     this.rocks.instanceMatrix.needsUpdate = true
+    if (this.rocks.geometry.attributes.aSeed) this.rocks.geometry.attributes.aSeed.needsUpdate = true
   }
 
   // ── 撞击检测 ──────────────────────────────────────────────────────────
