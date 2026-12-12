@@ -337,8 +337,10 @@ export class Atmosphere {
       if (frac <= 0) continue
       const center = b.holder.position
       const d = shipPos.distanceTo(center)
-      const alt = d - b.radius
-      const top = b.radius * frac
+      // 用逼近放大后的实际半径：行星在靠近时会生长，大气壳也得跟着长
+      const R = b.dispRadius || b.radius
+      const alt = d - R
+      const top = R * frac
       if (alt > top) continue
       const depth = 1 - Math.max(0, alt) / top
       if (!best || depth > best.depth) {

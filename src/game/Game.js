@@ -38,6 +38,7 @@ export class Game {
   constructor (canvas, state, hooks) {
     this.canvas = canvas
     this.state = state
+    this.state.ore = 0
     this.hooks = hooks || {}
     this.paused = false
     this.running = false
@@ -65,7 +66,7 @@ export class Game {
     this.headingHold = false
 
     // 武器：锁定机头前方最近的目标，左键（或 L）开火。弹道不设弹量，只发热。
-    this.weapon = { cd: 0, shots: 0, heat: 0, target: null, locked: false, dist: 0, fired: false }
+    this.weapon = { cd: 0, shots: 0, heat: 0, target: null, locked: false, dist: 0, fired: false, rock: null }
     this.hitCd = 0          // 撞击 / 中弹提示的节流
     this.dmgCd = 0          // 中弹无敌帧
     this.salvageCount = 0
@@ -136,6 +137,7 @@ export class Game {
     this.asteroids = new AsteroidField(this.scene, this.galaxy.stars)
     this.starSystems = new StarSystems(this.scene, this.galaxy.stars)
     this.mining = { progress: 0, id: null, holding: false }
+    this.state.ore = this.state.ore || 0
 
     this.sun = new Sun(this.scene)
     this.solarSystem = new SolarSystem(this.scene)
@@ -620,6 +622,20 @@ export class Game {
       holding,
       full
     }
+  }
+
+  // ── 陨石碎块回收 ──────────────────────────────────────────────────────
+  // 炮击碎裂的岩石会掉出矿块，飞到跟前自动收进货舱：一部分精炼成推进剂，
+  // 同时记进矿物账本（HUD 的 ORE）。
+  updatePickups () {
+    const a = this.asteroids
+    if (!a) return
+    const got = a.collect(this.ship.position, 52)
+    if (!got) return
+    this.ship.fuel = Math.min(MAX_FUEL, this.ship.fuel + got.fuel)
+    this.state.ore = (this.state.ore || 0) + 1
+    this.audio.confirm()
+    this.alert(`回收 ${got.kind.name} · 推进剂 +${got.fuel.toFixed(1)}% · 矿物 ${this.state.ore}`, 'info')
   }
 
   // ── 第三方空战 ────────────────────────────────────────────────────────
@@ -1168,6 +1184,8 @@ export class Game {
     // 全局
     this.sun.update(dt, this.elapsed)
     this.solarSystem.update(this.days, dt)
+    // 逼近放大：飞船越靠近行星，行星按视觉尺度生长（真实尺寸在 1200u/AU 的标尺下摆不下）
+    this.solarSystem.updateApproach(s.position, dt)
     this.activity.update(dt, this.elapsed)
     this.station.update(dt, this.elapsed)
     this.mission.update(dt)
@@ -1215,6 +1233,8 @@ export class Game {
 
     // 采矿（R 键，需贴近富矿）
     this.updateMining(dt)
+    // 炮击碎块回收（贴近自动吸入）
+    this.updatePickups()
     const warpK = this.warp.phase === 'transit'
       ? Math.sin(Math.PI * clamp(this.warp.t / WARP_TRANSIT, 0, 1))
       : 0
@@ -1271,17 +1291,26 @@ export class Game {
     w.locked = !!target
     w.dist = target ? target.group.position.distanceTo(s.position) : 0
 
+    // 岩石锁定：没有战机目标时，把机头前方最近的那块陨石当靶子
+    let rockLock = null
+    const a = this.asteroids
+    if (!target && a && a.solids && a.solids.length) {
+      let bd = 1600
+      for (const sol of a.solids) {
+        const to = sol.pos.clone().sub(s.position)
+        const d = to.length() - sol.r
+        if (d > bd || d < 0) continue
+        if (to.normalize().dot(fwd) < Math.cos(0.42)) continue
+        bd = d
+        rockLock = { solid: sol, dist: d }
+      }
+    }
+    w.rock = rockLock ? { dist: rockLock.dist } : null
+
     w.fired = false
     const firing = !warping && s.alive && (this.pointer.down || this.keys.has('KeyL'))
     if (!firing) return
 
-    if (!this.skirmish || !this.skirmish.active) {
-      if (w.cd <= 0) {
-        w.cd = 2.2
-        this.alert('火控：附近没有目标 — 遇上交火再来', 'warn')
-      }
-      return
-    }
     if (s.heat > 96 || w.heat > 0.985) {
       if (w.cd <= 0) {
         w.cd = 0.9
@@ -1309,7 +1338,28 @@ export class Game {
     dir.z += (Math.random() - 0.5) * 0.006
     dir.normalize()
 
-    this.skirmish.playerFire(muzzle, dir, 6200, 16)
+    // 有战机就交给空战系统打；没有也照样能开火（弹道是真实飞的）
+    if (this.skirmish) {
+      if (target) this.skirmish.playerFire(muzzle, dir, 6200, 16)
+      else this.skirmish.fireTracer(muzzle, dir, 6200, 16)
+    }
+
+    // 陨石：瞬时射线判定，命中扣血、碎裂掉矿
+    if (a) {
+      const rh = a.rayHit(muzzle, dir, 1800)
+      if (rh) {
+        const res = a.hitRock(rh, 16)
+        if (res && res.destroyed) {
+          const nm = res.kind ? res.kind.name : '矿脉'
+          this.alert(`陨石击碎 — ${nm}碎块散落，飞近自动回收`, 'info')
+          this.audio.blip(196, 0.26, 'sawtooth', 0.045)
+          this.flash(0.08)
+        } else if (res) {
+          this.audio.blip(1240 + Math.random() * 120, 0.03, 'square', 0.018)
+        }
+      }
+    }
+
     w.heat = Math.min(1, w.heat + 0.042)
     s.heat = Math.min(100, s.heat + 1.1)
     this.shakeAmt = Math.max(this.shakeAmt, 0.06)
@@ -1323,7 +1373,28 @@ export class Game {
   updateCollision (dt) {
     const s = this.ship
     const a = this.asteroids
-    if (!a || !s.alive) return
+    if (!s.alive) return
+
+    // 行星/卫星表面：没有这层挡板，逼近放大后的球体会被飞船直接穿过去，
+    // 从内部看就是一个"没有贴图的洞"。现在贴到地表会被弹开并擦出火花。
+    const surf = this.solarSystem.surface(s.position, 3.4)
+    if (surf) {
+      s.position.addScaledVector(surf.normal, surf.depth + 0.4)
+      const vn = s.velocity.dot(surf.normal)
+      if (vn < 0) s.velocity.addScaledVector(surf.normal, -vn * 1.6)
+      s.velocity.multiplyScalar(0.7)
+      if (!s.dev && this.hitCd <= 0) {
+        this.hitCd = 1.0
+        s.hull = Math.max(1, s.hull - 4)
+        s.heat = Math.min(100, s.heat + 6)
+        this.shake(0.3, 0.5)
+        this.audio.alarm()
+        this.alert(`${surf.name}地表 — 结构 ${Math.round(s.hull)}% · 拉起`, 'danger')
+      }
+      return
+    }
+
+    if (!a) return
     const hit = a.collide(s.position, 3.4)
     if (!hit) return
 
@@ -1422,6 +1493,7 @@ export class Game {
     st.cme = exposure
     st.cruise = s.cruise
     st.dev = this.dev
+    st.ore = this.state.ore || 0
     st.jumps = this.state.jumps || 0
     st.visited = this.galaxy.visited.size
     st.totalStars = this.galaxy.stars.length
@@ -1517,6 +1589,7 @@ export class Game {
       shots: this.weapon.shots,
       salvage: this.salvageCount,
       heat: this.weapon.heat * 100,
+      rock: this.weapon.rock,
       hasSkirmish: !!(this.skirmish && this.skirmish.active)
     }
     if (st.skirmish.active) {

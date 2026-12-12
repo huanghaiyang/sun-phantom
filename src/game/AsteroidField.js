@@ -184,6 +184,13 @@ export class AsteroidField {
     this.time = 0
     this._nearCache = null
     this._nearT = 0
+    // 可被炮火击中的岩石（每帧刷新，最多 140 条）
+    this.solids = []
+    this._solidPool = []
+    // 碎块掉落物
+    this.pickups = []
+    this._pickupPool = []
+    this.bursts = []
 
     this.buildClusters(stars || [])
     this.buildPoints()
@@ -435,32 +442,81 @@ export class AsteroidField {
     // 岩石只在带附近才实体化，远处交给点云
     const near = clamp(1 - (this._activeDist - c.radius) / 6000, 0, 1)
     const n = Math.floor(c.rocks.length * (0.25 + near * 0.75))
+    this.solids.length = 0
+    let si = 0
     for (let i = 0; i < n; i++) {
       const r = c.rocks[i]
+      if (r.seed === undefined) {
+        r.seed = Math.random() * 100
+        r.hpMax = 22 + r.s * 20
+        r.hp = r.hpMax
+        r.kind = ORE_KINDS[Math.floor(Math.random() * ORE_KINDS.length)]
+      }
+      // 击碎后 90 秒在带里重新凝聚一块（否则打完就空了）
+      if (r.dead) {
+        if (this.time > r.deadAt) {
+          r.dead = false
+          r.hp = r.hpMax
+        } else {
+          this._s.setScalar(0)
+          this._m.compose(this._v.set(0, 0, 0), this._q.identity(), this._s)
+          this.rocks.setMatrixAt(i, this._m)
+          continue
+        }
+      }
       this._v.set(Math.cos(r.a) * r.rr, r.y, Math.sin(r.a) * r.rr)
         .applyQuaternion(c.tilt)
         .add(c.center)
       this._q.setFromEuler(r.rot)
-      this._s.setScalar(r.s * (0.6 + near * 0.8))
+      const sc = r.s * (0.6 + near * 0.8)
+      this._s.setScalar(sc)
       this._m.compose(this._v, this._q, this._s)
       this.rocks.setMatrixAt(i, this._m)
-      this._seeds[i] = r.seed !== undefined ? r.seed : (r.seed = Math.random() * 100)
+      this._seeds[i] = r.seed
+      this._pushSolid(si++, this._v.x, this._v.y, this._v.z, sc * 1.06, r)
     }
 
     // 贴身碎石接在后面
     let total = n
     for (let i = 0; i < this._localRocks.length && total < this.maxRocks; i++) {
       const r = this._localRocks[i]
+      if (r.seed === undefined) {
+        r.seed = Math.random() * 100
+        r.hpMax = 20 + r.scale * 16
+        r.hp = r.hpMax
+        r.kind = ORE_KINDS[Math.floor(Math.random() * ORE_KINDS.length)]
+      }
+      if (r.dead) {
+        this._s.setScalar(0)
+        this._m.compose(this._v.set(0, 0, 0), this._q.identity(), this._s)
+        this.rocks.setMatrixAt(total, this._m)
+        this._seeds[total] = r.seed
+        total++
+        continue
+      }
       this._q.setFromEuler(r.rot)
       this._s.setScalar(r.scale)
       this._m.compose(r.pos, this._q, this._s)
       this.rocks.setMatrixAt(total, this._m)
-      this._seeds[total] = r.seed !== undefined ? r.seed : (r.seed = Math.random() * 100)
+      this._seeds[total] = r.seed
+      this._pushSolid(si++, r.pos.x, r.pos.y, r.pos.z, r.scale * 1.06, r)
       total++
     }
     this.rocks.count = total
     this.rocks.instanceMatrix.needsUpdate = true
     if (this.rocks.geometry.attributes.aSeed) this.rocks.geometry.attributes.aSeed.needsUpdate = true
+  }
+
+  _pushSolid (i, x, y, z, r, ref) {
+    let s = this._solidPool[i]
+    if (!s) {
+      s = { pos: new THREE.Vector3(), r: 0, ref: null }
+      this._solidPool[i] = s
+    }
+    s.pos.set(x, y, z)
+    s.r = r
+    s.ref = ref
+    this.solids.push(s)
   }
 
   // ── 撞击检测 ──────────────────────────────────────────────────────────
@@ -470,6 +526,7 @@ export class AsteroidField {
     if (!this._localRocks || !this._localRocks.length) return null
     let best = null
     for (const r of this._localRocks) {
+      if (r.dead) continue
       const dx = pos.x - r.pos.x
       const dy = pos.y - r.pos.y
       const dz = pos.z - r.pos.z
@@ -488,6 +545,137 @@ export class AsteroidField {
       }
     }
     return best
+  }
+
+  // ── 炮击：射线 - 球求交 ───────────────────────────────────────────────
+  // 只对当前实体化的岩石（最多 140 块）判定，弹速 6200 足够快，按瞬时射线算即可。
+  rayHit (origin, dir, maxDist = 1800) {
+    let bestT = maxDist
+    let best = null
+    const ox = origin.x, oy = origin.y, oz = origin.z
+    for (const s of this.solids) {
+      const dx = s.pos.x - ox, dy = s.pos.y - oy, dz = s.pos.z - oz
+      // 投影到射线上
+      const t = dx * dir.x + dy * dir.y + dz * dir.z
+      if (t < 4 || t > bestT) continue
+      const px = dx - dir.x * t, py = dy - dir.y * t, pz = dz - dir.z * t
+      const d2 = px * px + py * py + pz * pz
+      const r2 = s.r * s.r
+      if (d2 > r2) continue
+      // 进入球面的那个解
+      const back = Math.sqrt(Math.max(0, r2 - d2))
+      const tHit = Math.max(2, t - back)
+      if (tHit < bestT) { bestT = tHit; best = s }
+    }
+    return best
+  }
+
+  /** 打中一块岩石：扣血、迸碎屑；血量归零则击毁并掉矿 */
+  hitRock (solid, dmg) {
+    const r = solid.ref
+    if (!r || r.dead) return null
+    r.hp -= dmg
+    const color = r.kind ? r.kind.color : 0xffc27a
+    if (r.hp > 0) {
+      this.spawnBurst(solid.pos, color, 5, 0.55)
+      return { destroyed: false, kind: r.kind, pos: solid.pos }
+    }
+    r.dead = true
+    r.deadAt = this.time + 90
+    this.spawnBurst(solid.pos, 0xffb070, 26, 1)
+    this.spawnBurst(solid.pos, color, 12, 0.8)
+    // 掉 2~3 块矿
+    const n = 2 + Math.floor(Math.random() * 2)
+    for (let i = 0; i < n; i++) {
+      this.spawnShard(solid.pos, solid.r, r.kind)
+    }
+    return { destroyed: true, kind: r.kind, pos: solid.pos.clone() }
+  }
+
+  spawnShard (pos, rockR, kind) {
+    const g = new THREE.IcosahedronGeometry(0.55, 1)
+    let mesh = this._pickupPool.pop()
+    if (!mesh) {
+      mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: kind.color }))
+      this.group.add(mesh)
+    }
+    mesh.geometry = g
+    mesh.material.color.setHex(kind.color)
+    mesh.visible = true
+    const dir = new THREE.Vector3().randomDirection()
+    mesh.position.copy(pos).addScaledVector(dir, rockR * 0.9)
+    this.pickups.push({
+      mesh,
+      pos: mesh.position.clone(),
+      vel: dir.multiplyScalar(1.2 + Math.random() * 2.4),
+      kind,
+      fuel: kind.fuel * 0.35,
+      life: 26 + Math.random() * 6,
+      spin: new THREE.Vector3(Math.random(), Math.random(), Math.random()).multiplyScalar(2.2)
+    })
+  }
+
+  spawnBurst (pos, color, count, scale = 1) {
+    const p = this.bursts.find(b => b.life <= 0)
+    const burst = p || {
+      points: null,
+      pos: new THREE.Vector3(),
+      vel: null,
+      life: 0,
+      max: 0.1,
+      color: new THREE.Color()
+    }
+    if (!burst.points) {
+      const N = 60
+      const geo = new THREE.BufferGeometry()
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N * 3), 3))
+      const mat = new THREE.PointsMaterial({
+        size: 1.5, transparent: true, opacity: 1, depthWrite: false,
+        blending: THREE.AdditiveBlending, color: 0xffffff
+      })
+      burst.points = new THREE.Points(geo, mat)
+      burst.points.frustumCulled = false
+      burst.vel = new Float32Array(N * 3)
+      burst.count = N
+      this.group.add(burst.points)
+      this.bursts.push(burst)
+    }
+    const n = Math.min(count, burst.count)
+    const arr = burst.points.geometry.attributes.position.array
+    const vel = burst.vel
+    for (let i = 0; i < n; i++) {
+      const d = new THREE.Vector3().randomDirection().multiplyScalar(scale * (2 + Math.random() * 9))
+      arr[i * 3] = pos.x
+      arr[i * 3 + 1] = pos.y
+      arr[i * 3 + 2] = pos.z
+      vel[i * 3] = d.x
+      vel[i * 3 + 1] = d.y
+      vel[i * 3 + 2] = d.z
+    }
+    for (let i = n; i < burst.count; i++) {
+      arr[i * 3 + 1] = 1e6
+    }
+    burst.points.geometry.attributes.position.needsUpdate = true
+    burst.points.material.color.setHex(color)
+    burst.points.material.size = 1.1 + scale * 1.1
+    burst.life = 0.45 + scale * 0.35
+    burst.max = burst.life
+    burst.points.visible = true
+  }
+
+  /** 捡起身边的碎矿：返回获得的燃料/矿物 */
+  collect (shipPos, range = 48) {
+    let got = null
+    for (const p of this.pickups) {
+      if (p.life <= 0) continue
+      if (p.mesh.position.distanceTo(shipPos) > range) continue
+      p.life = 0
+      p.mesh.visible = false
+      this._pickupPool.push(p.mesh)
+      got = { fuel: p.fuel, kind: p.kind }
+      break
+    }
+    return got
   }
 
   // ── 富矿 ──────────────────────────────────────────────────────────────
@@ -606,6 +794,43 @@ export class AsteroidField {
       d.halo.material.opacity = 0.45 + 0.4 * pulse
       d.halo.scale.setScalar(d.scale * (8.2 + pulse * 1.6))
       d.mesh.material.uniforms.uGlowGain.value = 0.65 + 0.4 * pulse
+    }
+
+    // 击碎后的矿块：缓慢飘散、自转，飞到身边自动收入货舱
+    for (const p of this.pickups) {
+      if (p.life <= 0) continue
+      p.life -= dt
+      p.pos.addScaledVector(p.vel, dt)
+      p.mesh.position.copy(p.pos)
+      p.mesh.rotation.x += p.spin.x * dt
+      p.mesh.rotation.y += p.spin.y * dt
+      p.mesh.rotation.z += p.spin.z * dt
+      const k = p.life < 5 ? p.life / 5 : 1
+      p.mesh.scale.setScalar(0.55 + 0.45 * k)
+      if (p.life <= 0) {
+        p.mesh.visible = false
+        this._pickupPool.push(p.mesh)
+      }
+    }
+
+    // 迸溅碎屑
+    for (const b of this.bursts) {
+      if (b.life <= 0) { if (b.points) b.points.visible = false; continue }
+      b.life -= dt
+      const arr = b.points.geometry.attributes.position.array
+      const vel = b.vel
+      for (let i = 0; i < b.count; i++) {
+        if (arr[i * 3 + 1] > 5e5) continue
+        arr[i * 3] += vel[i * 3] * dt
+        arr[i * 3 + 1] += vel[i * 3 + 1] * dt
+        arr[i * 3 + 2] += vel[i * 3 + 2] * dt
+        vel[i * 3] *= 1 - dt * 2.4
+        vel[i * 3 + 1] *= 1 - dt * 2.4
+        vel[i * 3 + 2] *= 1 - dt * 2.4
+      }
+      b.points.geometry.attributes.position.needsUpdate = true
+      b.points.material.opacity = Math.max(0, b.life / b.max)
+      if (b.life <= 0) b.points.visible = false
     }
   }
 

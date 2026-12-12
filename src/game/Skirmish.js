@@ -105,6 +105,7 @@ export class Skirmish {
     this.group.add(this.tracerMesh)
 
     this.tracers = []
+    this.tracerOnly = false
     for (let i = 0; i < MAX_TRACERS; i++) {
       this.tracers.push({
         alive: false, faction: 0, ttl: 0, dmg: TRACER_DMG,
@@ -282,6 +283,15 @@ export class Skirmish {
     return true
   }
 
+  /** 无论有没有交火都能打的一发炮火（陨石炮击用）：曳光会自己飞完再消失 */
+  fireTracer (origin, dir, speed = 6200, dmg = 16) {
+    this.group.visible = true
+    this.tracerOnly = true
+    this._spawnTracer(origin, dir, PLAYER_FACTION, speed, dmg)
+    this._blast(origin, 26, 0.12)
+    return true
+  }
+
   /** 击毁残骸里掉出的回收舱：飞过去能捡燃料与结构件 */
   _dropSalvage (pos) {
     const mat = new THREE.SpriteMaterial({
@@ -317,7 +327,20 @@ export class Skirmish {
   }
 
   update (dt, playerPos, playerSpeed, playerVel) {
-    if (!this.active) return
+    if (!this.active) {
+      // 没有交火时也要推进玩家的炮火曳光（打陨石用），
+      // 曳光飞完就把临时可见的空战组收起来
+      if (this.tracerOnly) {
+        if (playerPos) this._playerPos.copy(playerPos)
+        this._updateTracers(dt, playerPos)
+        this._writeTracers()
+        if (!this.tracers.some(t => t.alive)) {
+          this.tracerOnly = false
+          this.group.visible = false
+        }
+      }
+      return
+    }
     this.life += dt
     if (playerPos) this._playerPos.copy(playerPos)
     if (playerVel) this._playerVel.copy(playerVel)

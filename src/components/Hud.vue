@@ -200,11 +200,13 @@ const warpVeil = computed(() => {
       <div class="gauge" v-if="s.weapon">
         <div class="gauge-head">
           <span>武器 / WEAPON</span>
-          <span :style="{ color: s.weapon.locked ? '#7dffb0' : 'rgba(150,200,225,.6)' }">
-            {{ s.weapon.locked ? '锁定 ' + s.weapon.dist.toFixed(1) + ' kU' : (s.weapon.hasSkirmish ? '搜索目标' : '待机') }}
+          <span :style="{ color: s.weapon.locked ? '#7dffb0' : (s.weapon.rock ? '#ffd28a' : 'rgba(150,200,225,.6)') }">
+            <template v-if="s.weapon.locked">锁定 {{ s.weapon.dist.toFixed(1) }} kU</template>
+            <template v-else-if="s.weapon.rock">陨石 {{ s.weapon.rock.dist.toFixed(0) }} u</template>
+            <template v-else>{{ s.weapon.hasSkirmish ? '搜索目标' : '待机' }}</template>
           </span>
         </div>
-        <div class="warp-sky">{{ '左键/L 开火 · 炮管 ' + Math.round(s.weapon.heat) + '%' }}<span v-if="s.weapon.salvage"> · 已回收 {{ s.weapon.salvage }}</span></div>
+        <div class="warp-sky">{{ '左键/L 开火 · 炮管 ' + Math.round(s.weapon.heat) + '%' }}<span v-if="s.weapon.salvage"> · 已回收 {{ s.weapon.salvage }}</span><span v-if="s.ore" style="color:#ffd28a"> · 矿物 {{ s.ore }}</span></div>
       </div>
       <div class="gauge-head" style="margin-top: 10px; justify-content: space-between;">
         <span>最近恒星</span>

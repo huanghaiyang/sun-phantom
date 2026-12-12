@@ -116,7 +116,48 @@ function fixSeam (canvas, band = 10) {
   ctx.putImageData(img, 0, 0)
 }
 
-function toTexture (canvas, { srgb = true, repeat = true, mips = true, seam = true } = {}) {
+/**
+ * 等距柱状贴图的极区清洗：
+ * 球面 UV 在极点处把整行像素挤成一个点，只要那一行有噪声、色块或色差，
+ * 到球上就会变成一块「方斑」（用户看到的方块黑贴图就是这么来的）。
+ * 这里把靠近两极的若干行，按权重向该行平均值收敛 —— 最后极点是一个干净的单色冠。
+ */
+function polishPoles (canvas, rowsFrac = 0.075) {
+  const w = canvas.width
+  const h = canvas.height
+  if (w < 16 || h < 16) return
+  const ctx = canvas.getContext('2d')
+  const img = ctx.getImageData(0, 0, w, h)
+  const d = img.data
+  const edge = Math.max(2, Math.round(h * rowsFrac))
+  for (let side = 0; side < 2; side++) {
+    for (let k = 0; k < edge; k++) {
+      const y = side === 0 ? k : h - 1 - k
+      // 极点行完全拉平，往下逐渐减弱
+      const t = 1 - k / edge
+      const amp = Math.pow(t, 1.5) * 0.96
+      const base = y * w * 4
+      let r = 0, g = 0, b = 0, a = 0
+      for (let x = 0; x < w; x++) {
+        const i = base + x * 4
+        r += d[i]; g += d[i + 1]; b += d[i + 2]; a += d[i + 3]
+      }
+      const inv = 1 / w
+      r *= inv; g *= inv; b *= inv; a *= inv
+      for (let x = 0; x < w; x++) {
+        const i = base + x * 4
+        d[i] = d[i] + (r - d[i]) * amp
+        d[i + 1] = d[i + 1] + (g - d[i + 1]) * amp
+        d[i + 2] = d[i + 2] + (b - d[i + 2]) * amp
+        d[i + 3] = d[i + 3] + (a - d[i + 3]) * amp
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+}
+
+function toTexture (canvas, { srgb = true, repeat = true, mips = true, seam = true, polar = false } = {}) {
+  if (polar) polishPoles(canvas)
   if (seam) fixSeam(canvas)
   const t = new THREE.CanvasTexture(canvas)
   t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace
@@ -237,8 +278,9 @@ function makeEarth () {
       const wy = fbm(u * 4 + 91.3, v * 4 + 17.1, 3) - 0.5
       const detail = fbm(u * 8 + wx * 1.8, v * 8 + wy * 1.8, 6)
       const cont = fbm(u * 2 + 31.7, v * 2 + 5.3, 3)
-      // 大陆集中在中纬度，两极偏海
-      const polarSea = smoothstep(0.58, 1.0, lat) * 0.07
+      // 大陆集中在中纬度，两极偏海（旧版 0.07 太弱，极区整片被当成陆地，
+      // 苔原色铺满一整个纬度带，到球极上就是一块灰黑方斑）
+      const polarSea = smoothstep(0.46, 1.0, lat) * 0.21
       let e = detail * 0.62 + cont * 0.48 - polarSea
       if (e > WL) {
         // 陆地：叠加山脉
@@ -247,7 +289,7 @@ function makeEarth () {
       }
       height[idx] = e
       landMask[idx] = e > WL ? 1 : 0
-      const iceEdge = 0.84 - fbm(u * 6 + 12.5, v * 6 + 3.3, 3) * 0.10
+      const iceEdge = 0.775 - fbm(u * 6 + 12.5, v * 6 + 3.3, 3) * 0.055
       iceMask[idx] = smoothstep(iceEdge, iceEdge + 0.05, lat)
       moist[idx] = fbm(u * 5 + 61.2, v * 5 + 22.9, 4)
     }
@@ -260,17 +302,28 @@ function makeEarth () {
     const lat = Math.abs(v - 0.5) * 2
     const e = height[idx]
     if (e > WL) {
-      // 陆地：按纬度 + 湿度分带
+      // 陆地：按纬度 + 湿度分带。
+      // 这里必须用连续权重 —— 原来的 if (lat > 0.70) 硬切换会在球面上拉出一条
+      // 笔直的横线，转到球极就成了一大块边缘锋利的色斑。
       const m = moist[idx]
       const alt = smoothstep(WL + 0.16, WL + 0.46, e)
-      if (lat > 0.70) {
-        mixRGB(out, TUNDRA, ROCKC, m)
-      } else if (lat < 0.24) {
-        // 副热带沙漠：湿度低的地方更黄
-        mixRGB(out, SAVANNA, DESERT, smoothstep(0.48, 0.26, m))
-      } else {
-        mixRGB(out, SAVANNA, FOREST, smoothstep(0.30, 0.56, m))
-        if (lat > 0.50) mixRGB(out, out, TAIGA, smoothstep(0.48, 0.74, lat))
+      const wDesert = smoothstep(0.30, 0.17, lat)
+      const wTundra = smoothstep(0.60, 0.80, lat)
+      const wTemp = Math.max(0, 1 - wDesert - wTundra)
+
+      // 温带：草原 → 森林 → 针叶林
+      const cr = [0, 0, 0]
+      mixRGB(cr, SAVANNA, FOREST, smoothstep(0.30, 0.56, m))
+      mixRGB(cr, cr, TAIGA, smoothstep(0.44, 0.72, lat) * 0.9)
+      // 副热带沙漠：湿度低的地方更黄
+      const cd = [0, 0, 0]
+      mixRGB(cd, SAVANNA, DESERT, smoothstep(0.48, 0.26, m))
+      // 苔原 / 裸岩
+      const ct = [0, 0, 0]
+      mixRGB(ct, TUNDRA, ROCKC, m)
+
+      for (let c = 0; c < 3; c++) {
+        out[c] = cr[c] * wTemp + cd[c] * wDesert + ct[c] * wTundra
       }
       // 赤道雨林加深
       if (lat < 0.14 && m > 0.45) mixRGB(out, out, [24, 62, 34], 0.55)
@@ -379,11 +432,11 @@ function makeEarth () {
   sctx.putImageData(simg, 0, 0)
 
   return {
-    map: toTexture(canvas),
-    clouds: toTexture(clouds.canvas),
+    map: toTexture(canvas, { polar: true }),
+    clouds: toTexture(clouds.canvas, { polar: true }),
     night: toTexture(nightBlur),
     spec: toTexture(specCanvas, { srgb: false }),
-    normal: toTexture(normalMapFromHeight(height, w, h, 46), { srgb: false }),
+    normal: toTexture(normalMapFromHeight(height, w, h, 46), { srgb: false, polar: true }),
     res: [w, h]
   }
 }
@@ -473,8 +526,8 @@ function buildRocky (opts) {
   const built = makeRocky(opts)
   drawCraters(built.ctx, built.w, built.h, opts.craters ?? 90, opts.craterSize ?? 26, opts.seed ?? 3)
   return {
-    map: toTexture(built.canvas),
-    normal: toTexture(normalMapFromHeight(built.height, built.w, built.h, 22), { srgb: false }),
+    map: toTexture(built.canvas, { polar: true }),
+    normal: toTexture(normalMapFromHeight(built.height, built.w, built.h, 22), { srgb: false, polar: true }),
     res: [built.w, built.h]
   }
 }
@@ -518,8 +571,8 @@ function makeMars () {
   }
   drawCraters(ctx, w, h, 320, 9, 11)
   return {
-    map: toTexture(canvas),
-    normal: toTexture(normalMapFromHeight(height, w, h, 9), { srgb: false }),
+    map: toTexture(canvas, { polar: true }),
+    normal: toTexture(normalMapFromHeight(height, w, h, 9), { srgb: false, polar: true }),
     res: [w, h]
   }
 }
@@ -545,7 +598,7 @@ function makeVenus () {
     out[1] *= 1 - dim
     out[2] *= 1 - dim
   })
-  return { map: toTexture(canvas), res: [w, h] }
+  return { map: toTexture(canvas, { polar: true }), res: [w, h] }
 }
 
 // ───────────────────────────── 气态巨行星 ─────────────────────────────
@@ -604,7 +657,7 @@ function makeGas ({
     out[1] *= 1 - polar * 0.20
     out[2] *= 1 - polar * 0.16
   })
-  return { map: toTexture(canvas), res: [w, h] }
+  return { map: toTexture(canvas, { polar: true }), res: [w, h] }
 }
 
 function makeIceGiant ({ w = 512, h = 256, palette, bandFreq = 5, spot = null, streak = [214, 232, 250] }) {
@@ -632,7 +685,7 @@ function makeIceGiant ({ w = 512, h = 256, palette, bandFreq = 5, spot = null, s
     out[1] *= 1 - polar * 0.14
     out[2] *= 1 - polar * 0.08
   })
-  return { map: toTexture(canvas), res: [w, h] }
+  return { map: toTexture(canvas, { polar: true }), res: [w, h] }
 }
 
 // ───────────────────────────── 土星环 ─────────────────────────────

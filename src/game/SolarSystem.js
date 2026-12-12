@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { AU, TAU, TIME_SCALE } from './constants.js'
+import { AU, TAU, TIME_SCALE, clamp } from './constants.js'
 import { PLANETS, stateAtEpoch, orbitLine } from './OrbitalMechanics.js'
 import { planetTextureSet } from './PlanetTextures.js'
 import {
@@ -166,6 +166,8 @@ export class SolarSystem {
         halo,
         ring,
         radius,
+        dispRadius: radius,
+        scaleK: 1,
         posAU: 0,
         spin: Math.random() * TAU,
         cloudSpin: Math.random() * TAU
@@ -239,6 +241,73 @@ export class SolarSystem {
     b.atmo.material.uniforms.uSunDir.value.copy(dir)
     if (b.ring) b.ring.material.uniforms.uSunDir.value.copy(dir)
     if (b.moon) b.moon.mesh.material.uniforms.uSunDir.value.copy(dir)
+  }
+
+  /**
+   * 逼近放大：真实地球半径 6371 km，在 1 AU = 1200 世界单位的标尺下只有 0.0055 单位，
+   * 照真实比例摆进来什么也看不见。所以尺度分成两段：
+   *   1) 常驻尺度 —— 行星之间、行星与恒星的相对大小照真实比例（第 9 轮已定）
+   *   2) 逼近尺度 —— 玩家靠近到 9R 以内时，这颗行星连续长到 2.45R，
+   *      到 2.45R 时表面几乎铺满视野（地球 300 → 735，视角约 145°），
+   *      再配合拖拽感和大气壳，近距离就不会像一张贴纸。
+   * 只放大「最近的那一颗」，避免地金相位对齐时两颗球体互相穿插。
+   */
+  updateApproach (shipPos, dt) {
+    let nearest = null
+    let nd = Infinity
+    for (const b of this.bodies) {
+      const d = shipPos.distanceTo(b.holder.position)
+      if (d < nd) { nd = d; nearest = b }
+    }
+    for (const b of this.bodies) {
+      let target = 1
+      if (b === nearest) {
+        const R = b.radius
+        // d/R 从 9 降到 3 的区间内插值；3R 以内保持满值，表面固定在 2.45R，
+        // 于是飞船被推到 2.57R 左右停住，不会出现"越靠越被挤出去"的震荡
+        const t = clamp((9 - nd / R) / 6, 0, 1)
+        const s = t * t * (3 - 2 * t)
+        target = 1 + 1.45 * s
+      }
+      const k = 1 - Math.exp(-dt * 2.4)
+      b.scaleK += (target - b.scaleK) * k
+      b.holder.scale.setScalar(b.scaleK)
+      b.dispRadius = b.radius * b.scaleK
+
+      // 光晕是加性混合的大 Sprite，机位进到光晕里面会把整屏刷成灰雾，
+      // 所以越贴近行星，外晕越淡
+      if (b.halo) {
+        const alt = nd / Math.max(b.dispRadius, 1)
+        const fade = clamp((alt - 1.05) / 2.6, 0.04, 1)
+        b.halo.material.opacity = (b.halo.userData.strength || 0.3) * fade
+      }
+    }
+  }
+
+  /** 行星表面：返回穿透信息，交给 Game 推出去（用放大后的实际半径） */
+  surface (pos, shipRadius = 3.4) {
+    let best = null
+    for (const b of this.bodies) {
+      const c = b.holder.position
+      const dx = pos.x - c.x, dy = pos.y - c.y, dz = pos.z - c.z
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      // 地表挡板放在云层之外（1.022R）：贴着球面停会被云壳整个糊住，
+      // 玩家看到的是一整屏灰雾而不是星球
+      const rr = b.dispRadius * 1.022 + shipRadius
+      if (d >= rr) continue
+      const depth = rr - d
+      if (best && depth <= best.depth) continue
+      const inv = d > 1e-4 ? 1 / d : 0
+      best = {
+        body: b,
+        name: b.data.name,
+        depth,
+        normal: d > 1e-4
+          ? new THREE.Vector3(dx * inv, dy * inv, dz * inv)
+          : new THREE.Vector3(0, 1, 0)
+      }
+    }
+    return best
   }
 
   update (days, dt) {

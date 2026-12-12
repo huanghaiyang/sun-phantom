@@ -45,6 +45,7 @@ const state = reactive({
   mapMode: 'local',
   cruise: false,
   dev: false,
+    ore: 0,
   warp: { phase: 'idle', charge: 0, cooldown: 0, target: '', targetHip: '', targetSky: '', targetRealLy: 0, targetLy: 0, range: 535, ready: true },
   nearestStar: null,
   visited: 0,
