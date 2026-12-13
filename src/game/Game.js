@@ -23,6 +23,7 @@ import { Galaxy } from './Galaxy.js'
 import { WarpFX } from './WarpFX.js'
 import { Skirmish } from './Skirmish.js'
 import { AsteroidField } from './AsteroidField.js'
+import { GpuProfile } from './GpuProfile.js'
 import { DustFlow } from './DustFlow.js'
 import { NebulaField } from './NebulaField.js'
 import { sectorAt } from './sector.js'
@@ -96,9 +97,16 @@ export class Game {
       antialias: true,
       logarithmicDepthBuffer: true,
       powerPreference: 'high-performance',
-      alpha: false
+      alpha: false,
+      stencil: false,
+      depth: true,
+      preserveDrawingBuffer: false
     })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75))
+    // 硬件 GPU 探测 + 动态分辨率：软件渲染（SwiftShader/llvmpipe）会被点名
+    this.gpu = new GpuProfile(this.canvas)
+    this.gpu.onChange = (ratio) => this.renderer.setPixelRatio(ratio)
+    this.renderer.setPixelRatio(this.gpu.ratio)
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.toneMappingExposure = 1.05
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
@@ -1415,6 +1423,14 @@ export class Game {
     this.audio.resume()
     this.clock.start()
     this.loop()
+    // GPU 侧只提示一次：软件渲染时要让玩家知道不是游戏卡，是浏览器没吃到显卡
+    if (this.gpu) {
+      if (this.gpu.software) {
+        this.alert(`图形：当前是软件渲染（${this.gpu.shortName}）— 请在浏览器设置里开启"使用硬件加速"`, 'danger')
+      } else {
+        this.alert(`图形：${this.gpu.snapshot().tier} · GPU 已启用（${this.gpu.shortName}）`, 'info')
+      }
+    }
   }
 
   pause () {
@@ -1579,7 +1595,10 @@ export class Game {
   loop = () => {
     if (!this.running) return
     this.raf = requestAnimationFrame(this.loop)
-    const dt = Math.min(this.clock.getDelta(), 0.05)
+    const raw = this.clock.getDelta()
+    const dt = Math.min(raw, 0.05)
+    // GPU 侧：滚动帧时间 → 动态分辨率（软件渲染时先把分辨率压下来保住操作手感）
+    if (this.gpu) this.gpu.tick(raw * 1000)
 
     // 星图：模拟暂停，只更新星图自己的相机与选中态，然后单独渲染它的场景
     if (this.starMap && this.starMap.open) {
@@ -2397,6 +2416,9 @@ export class Game {
     } else {
       st.spatial = null
     }
+
+    // GPU：档位 / 实际渲染器 / 动态分辨率 / 帧时间
+    st.gpu = this.gpu ? this.gpu.snapshot() : null
 
     // 星图（低频更新）
     if (this.elapsed > this.nextMapUpdate) {

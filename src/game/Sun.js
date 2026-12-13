@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { sunHaloTexture } from './GlowTexture.js'
 import { SUN_RADIUS, TAU, clamp } from './constants.js'
 import { NOISE_GLSL } from './shaders/noise.glsl.js'
 
@@ -267,27 +268,10 @@ const raysFrag = /* glsl */`#include <logdepthbuf_pars_fragment>
   }
 `
 
-function haloTexture (size = 512) {
-  const c = document.createElement('canvas')
-  c.width = c.height = size
-  const ctx = c.getContext('2d')
-  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2)
-  // 中心挖空，避免把日面本身糊成一团白
-  g.addColorStop(0.0, 'rgba(255,240,205,0)')
-  g.addColorStop(0.115, 'rgba(255,225,180,0)')
-  g.addColorStop(0.14, 'rgba(255,205,150,0.12)')
-  g.addColorStop(0.18, 'rgba(255,185,115,0.26)')
-  g.addColorStop(0.24, 'rgba(255,165,90,0.20)')
-  g.addColorStop(0.32, 'rgba(255,145,65,0.13)')
-  g.addColorStop(0.45, 'rgba(255,125,45,0.07)')
-  g.addColorStop(0.62, 'rgba(255,105,30,0.035)')
-  g.addColorStop(0.82, 'rgba(255,85,20,0.012)')
-  g.addColorStop(1.0, 'rgba(255,60,0,0.0)')
-  ctx.fillStyle = g
-  ctx.fillRect(0, 0, size, size)
-  const t = new THREE.CanvasTexture(c)
-  t.colorSpace = THREE.SRGBColorSpace
-  return t
+// 日面外晕：half-float 解析剖面。8-bit canvas 渐变在 0.01–0.03 这一档
+// 只有两三个色阶，叠在深空里就是一圈圈"光晕斑块"。
+function haloTexture () {
+  return sunHaloTexture()
 }
 
 export class Sun {

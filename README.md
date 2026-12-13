@@ -673,3 +673,60 @@ vec3 dp = ndir * (uDetailScale.x * 140.0);   // 云层 180.0
 `npm run build` 通过：890.62 kB / gzip 265.82 kB（LanceDB 全在 Node 端，前端体积只涨了配置层）。
 
 实测图：`docs/r20-hud.png`（深空索引块 / 10,002 星系 · 56,300 天体 · 分类统计）、`r20-scan.png`（按 N 扫描带环行星）、`r20-arrive.png`（跃迁 HIP 37901，右栏切换为该星系 b/c 行星）。
+
+
+## 第 21 轮：光晕去色阶、C++ 大气引擎（48 天体各自一套）、GPU 档位与动态分辨率
+
+这一轮三件事：把"光晕斑块"从根上修掉、把大气从着色器里的几个魔数换成**离线烘焙的物理剖面**、让渲染管线按 GPU 能力自己选档。
+
+### 1. 光晕斑块：8-bit 渐变是根因
+
+旧实现所有光斑（恒星辉光、行星外晕、日冕）都来自 canvas 2D 径向渐变贴图。canvas 存储是 8-bit sRGB，而径向剖面在暗部只剩 2–5 个色阶（比如 alpha 从 0.012 到 0.004 只跨 2 级），`AdditiveBlending` 一叠加，屏幕上就是一圈一圈的同心色带；行星或环遮住巨大的 sprite 时还会切出一道硬边。
+
+改法（`src/game/GlowTexture.js`）：不再画渐变，而是**逐像素解析剖面写 RGBA16F**。`radialProfileTexture(profile, size, tint)` 用自带的 `f32ToF16()`（IEEE binary16）把浮点 alpha 写成 `HalfFloatType` 的 `DataTexture`，`LinearFilter`、无 mipmap。三套剖面：
+
+- `starGlowProfile`：`exp(-26r)` 日面 + `0.30·exp(-7.2r)` + `0.075·exp(-3.1r)` 外层；
+- `limbGlowProfile`：内沿 0.769R，向外 0.17R 收 0；
+- `sunHaloProfile`：0.13R 挖空、0.185R 最亮 0.26。
+
+实测这个 512×512 的贴图沿半径有 **220 个不同的 alpha 值**（旧的 8-bit 渐变是 3–5 个），所以色阶在数据层面已经不可能出现。
+
+恒星日冕另外做了几何化：`Galaxy.js` 的日面 quad 放大到 6 倍（`uQuadScale`），片元里以日面半径为单位算 `0.42·exp(-3.2d) + 0.12·exp(-1.1d)` 的解析日冕，删掉了原来那个巨大的 `coronaGlow` sprite —— 遮挡切边也随之消失。
+
+### 2. 大气：C++ 引擎烘焙，前端只吃数据
+
+`atmosphere/` 是一个独立的 C++17 引擎（`g++` 直接构建，`build.ps1` 一键编译 + 单测 + 烘焙）：
+
+- `core`：81 个波长（380–780 nm，5 nm）的光谱框架、26 种气体的摩尔质量/折射率/King 因子、瑞利截面、吸收带、连续吸收、13 种凝结核的饱和蒸汽压。
+- `mie`：Lentz 连分式播种 + Miller 下行递推的稳定 Mie 计算，逐点对齐 `miepython`（x=1 → Qext 0.0939，x=5 → 3.5910，x=200 → 2.0555，g 0.8757）。
+- `profile`：128 层静力平衡积分（气压单调、地球标高 8.47 km、声速 341 m/s）、凝结削减、纬向风。
+- `optics`：`buildCoeffs` 给出每个天体的 β_R/β_M/β_abs 光谱，`skyColorSpectral` 用半无限层反射率 `R=(1-s)/(1+s)`、`s=√(1-ω)` 合成天空色 —— 地球的蓝、火星的土黄、土卫六的橙都来自 β 的波长结构，不是手调色号。
+- `bodies`：太阳系 21 个真实天体 + 25 个系外原型（热木星、海洋行星、熔岩世界、氦行星…），程序化行星按 `archetypeFor(type, radius, tempK)` 落到原型上。
+- `bake`：导出 `public/data/atmospheres.json`（48 天体 / 6144 层）与 `src/generated/atmo_profiles.inc`（24,626 行数值表）。
+
+规模：手写引擎 2,177 行 + 烘焙表 24,626 行 = **26,803 行**。
+
+前端接入（`src/game/AtmoData.js` + `PlanetVisual.js` 的 `ATMO_FRAG`）：每颗天体把自己的 β_R/β_M/β_abs、标高、云顶、云光学厚度、Mie 各向异性、烘焙天空色传进着色器。着色器把**可视壳厚度线性映射到真实的 0..topKm 高度区间**，密度与光程仍按真实公里算 —— 这样壳被视觉放大，光学厚度却是真的，地球 8.5 km 和金星 15.9 km 的标高会给出完全不同的边缘亮度。前向散射改用 Henyey-Greenstein 相函数（`uMieG`），不再靠 `pow(mu, 6)` 手调。
+
+实测 uniform（运行时读出）：地球 `top 240 km / H 8.47 / β_R(550) 0.0114`、金星 `H 15.9 / β_R 1.0227`、火星 `β_R 0.0002`、木星 `H 23.76 / mieG 0.99` —— 四颗天体四套系数，不是同一份复制。
+
+已知偏差（如实记录）：金星天空色仍偏冷白（真实应是奶油黄），土卫六的托林霾颜色偏蓝了一点。原因是 90 bar 的 CO₂ 瑞利散射在模型里太强势，把气溶胶的显色压过去了；已经在 `bake.cpp` 里加了"有色颗粒按 τ 权重做保亮度色相插值"的显色项，但权重上限 0.88 仍不足以完全翻转。
+
+### 3. GPU：探测档位 + 动态分辨率
+
+`src/game/GpuProfile.js` 用一个临时 canvas 探测 `WEBGL_debug_renderer_info`，软件渲染（SwiftShader/llvmpipe/Basic Render…）判 `basic` 档（pixelRatio 0.62），其余按 `ultra/high/medium/low` 给 1.0/0.9/0.78/0.66；运行时按 20 帧滚动平均，超过 1.35×16.7 ms 就降 0.08，低于 0.72× 就升 0.05（0.5–dprCap）。`Game.js` 在构造时接入 `onChange → setPixelRatio`，`start()` 时若判定软件渲染会在 HUD 顶部提示"请在浏览器里开启硬件加速"，`pushState` 把 `gpu.snapshot()` 注入 HUD 右栏"图形 / GPU"块。
+
+本机截图环境是 SwiftShader，所以 HUD 显示 `SOFT · ratio 0.54 · 11 fps` —— 这条链路是通的，真机带硬件加速时会走 high/ultra。
+
+### 4. 这一轮踩到的坑
+
+1. **`const int N = physical ? 14 : 6;` 直接编译失败** —— GLSL 的 `const` 必须是编译期常量，不能依赖 uniform。改成固定 14 段，`physical` 只控制采样方式。
+2. **天空色用"每公里 × 9"是错的**：地球的云 0.47/km 乘 9 直接把天空压成纯白，土卫六 4.2 的托林霾被稀释成薄霾、天空算成蓝的。改成先把竖直柱光学厚度 `tauRcol / tauClearCol / tauAcol` 算进 `OpticalCoeffs`，天空色一律用柱量。
+3. **霾的散射柱量重复计入了吸收**：`colHaze` 累的是消光，`sca` 又拿它当散射，ω 被虚高。改成 `colHaze += τ·ssa`、吸收单列。
+4. **甲烷吸收截面小了 4 个数量级**（1.6e-30 写成 m²/molecule 的物理值应是 1e-26 量级），导致海王星、天王星算出来是红的。改到 6e-28 后冰巨星变蓝，但 545 nm 那条带太强会把木星/土星的绿通道打成 0，最后把 545 nm 压到 2e-29。
+5. **无大气天体算出 `[0,1,0]`**：全零光谱归一化时除零。加了 `sanitize` + `topKm < 1` 置零。
+
+`npm run build` 通过（957.99 kB / gzip 292.47 kB）。单测 20 项全绿（瑞利截面、λ⁴ 依赖、O₃ 查普伊斯带、地球 τ/H/声速、金星云 τ、泰坦霾、Mie 五点对照、CS 相函数归一、天空蓝、48 条剖面有限）。
+
+实测图：`docs/r21-earth-limb.png`（1.25R 掠过地球，边缘蓝边 + 云顶）、`docs/r21-venus-limb.png`（金星 1.35R）、`docs/r21-saturn-atmo.png`（土星环与大气）、`docs/r21-sun-a.png` / `r21-sun-corona.png`（日面与日冕，无同心色阶）。
+

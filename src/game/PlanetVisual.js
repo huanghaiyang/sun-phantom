@@ -285,7 +285,24 @@ const ATMO_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
   uniform float uStrength;
   uniform float uDensity;
   uniform vec3 uSunColor;
+  // ── 来自 C++ 大气引擎烘焙的物理系数（每颗天体一套） ──────────────────
+  uniform vec3 uBetaR;      // 瑞利散射 1/km
+  uniform vec3 uBetaM;      // 米氏散射 1/km（云 + 霾）
+  uniform vec3 uBetaA;      // 吸收 1/km（臭氧/甲烷/…）
+  uniform float uScaleH;    // 标高 km
+  uniform float uTopKm;     // 大气顶高度 km（0 = 无大气数据，退回旧模型）
+  uniform float uMieG;      // 米氏各向异性
+  uniform vec3 uSkyRGB;     // 烘焙天空色（晴空）
+  uniform vec3 uHazeRGB;    // 烘焙天空色（霾主导）
+  uniform float uCloudTop;  // 云顶高度 km
+  uniform float uCloudTau;  // 云光学厚度
   varying vec3 vWP;
+
+  // Henyey-Greenstein 相函数：气态巨星的"前向散射亮边"靠它，而不是靠 power 手调
+  float hgPhase (float mu, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (12.566370614 * pow(1.0 + g2 - 2.0 * g * mu, 1.5));
+  }
 
   void main () {
 	#include <logdepthbuf_fragment>
@@ -314,37 +331,72 @@ const ATMO_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
     if (t1 <= t0 + 0.001) discard;
 
     float thick = max(uAtmoR - uPlanetR, 0.001);
-    float H = thick * 0.36;
-    vec3 beta = vec3(0.52, 1.10, 2.55) * uDensity;
+    bool physical = uTopKm > 0.001;
 
-    const int N = 6;
+    // 旧模型兜底（没有烘焙数据的天体）：指数壳 + 硬编码 beta
+    float H = thick * 0.36;
+    vec3 beta = physical ? (uBetaR + uBetaM) : vec3(0.52, 1.10, 2.55) * uDensity;
+    vec3 betaAbs = physical ? uBetaA : vec3(0.0);
+
+    const int N = 14;
     float ds = (t1 - t0) / float(N);
     vec3 od = vec3(0.0);
+    vec3 odAbs = vec3(0.0);
     float vis = 0.0;
+    float cloudAcc = 0.0;
+    float sumDens = 0.0;
 
     for (int i = 0; i < N; i++) {
       vec3 p = ro + rd * (t0 + ds * (float(i) + 0.5));
-      float hgt = max(length(p - uCenter) - uPlanetR, 0.0);
-      float dens = exp(-hgt / H) * ds / thick;
-      od += beta * dens;
+      float rr = length(p - uCenter);
+      float dens;
+      float dsv;
+      if (physical) {
+        // 把可视壳厚度线性映射到真实 0..topKm 的高度区间：
+        // 视觉上壳被放大了，但光程与密度用的仍是真实公里数，
+        // 因此 8.5 km 的地球标高也能在放大的壳里给出正确的光学厚度。
+        float x = clamp((rr - uPlanetR) / thick, 0.0, 1.0);
+        float altKm = x * uTopKm;
+        dens = exp(-altKm / max(uScaleH, 0.1));
+        dsv = (ds / thick) * uTopKm;
+        // 云层：在云顶附近加一层短寿命高散射，让行星边缘出现"云顶白边"
+        float cloudBand = smoothstep(uCloudTop * 0.62, uCloudTop, altKm) *
+                         (1.0 - smoothstep(uCloudTop, uCloudTop * 1.35 + 0.5, altKm));
+        cloudAcc += cloudBand * dsv * (uCloudTau / max(uTopKm * 0.35, 0.5));
+      } else {
+        float hgt = max(rr - uPlanetR, 0.0);
+        dens = exp(-hgt / H);
+        dsv = ds / thick;
+      }
+      od += beta * dens * dsv;
+      odAbs += betaAbs * dens * dsv;
+      sumDens += dens * dsv;
 
       // 这一点是否在行星本影里
       vec3 oc2 = p - uCenter;
       float b2 = dot(oc2, uSunDir);
       float d2 = b2 * b2 - (dot(oc2, oc2) - uPlanetR * uPlanetR);
       float litP = (d2 > 0.0 && b2 < 0.0) ? 0.0 : 1.0;
-      vis += dens * litP;
+      vis += dens * dsv * litP;
     }
 
-    vec3 trans = exp(-od);
-    vec3 col = (1.0 - trans) * uSunColor * uStrength;
+    vec3 odTot = od + odAbs;
+    vec3 trans = exp(-odTot);
+
+    // 颜色：物理模式下由 beta 的波长结构 + 烘焙天空色共同决定
+    vec3 tint = physical ? mix(uSkyRGB, uHazeRGB, clamp(cloudAcc * 0.6, 0.0, 1.0)) : uColor;
+    vec3 col = (1.0 - trans) * uSunColor * uStrength * mix(vec3(1.0), tint, physical ? 0.92 : 0.0);
 
     // 前向散射：逆光看过去整圈更亮（真实的"日出环"）
     float mu = dot(rd, uSunDir);
-    float phase = 0.62 + 0.85 * pow(max(mu, 0.0), 6.0);
-    // vis / Σdens = 这条视线上被太阳照到的比例
-    float sumD = od.x / max(beta.x, 0.00001);
-    float lit = clamp(vis / max(sumD, 0.00001), 0.0, 1.0);
+    float phase;
+    if (physical) {
+      float g = clamp(uMieG, 0.0, 0.92);
+      phase = 0.55 + 2.4 * hgPhase(-mu, g) + 0.55 * pow(max(mu, 0.0), 6.0);
+    } else {
+      phase = 0.62 + 0.85 * pow(max(mu, 0.0), 6.0);
+    }
+    float lit = clamp(vis / max(sumDens, 0.00001), 0.0, 1.0);
     col *= phase * (0.12 + 0.88 * lit);
 
     float a = clamp(max(col.r, max(col.g, col.b)) * 1.35, 0.0, 0.94);
@@ -354,9 +406,16 @@ const ATMO_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
   }
 `
 
+// 把烘焙数据打包成 uniform。physical 为空时 createAtmosphere 走旧的可调模型。
 export function createAtmosphere (radius, color, {
-  strength = 1.0, power = 3.0, density = 1.0, segments = 64, planetRadius = 0
+  strength = 1.0, power = 3.0, density = 1.0, segments = 64, planetRadius = 0, physical = null
 } = {}) {
+  const biome = physical || {}
+  const betaR = biome.betaR || [0, 0, 0]
+  const betaM = biome.betaM || [0, 0, 0]
+  const betaA = biome.betaA || [0, 0, 0]
+  const sky = biome.skyRGB || [1, 1, 1]
+  const haze = biome.hazeRGB || sky
   const mat = new THREE.ShaderMaterial({
     uniforms: {
       uColor: { value: new THREE.Color(color) },
@@ -366,7 +425,17 @@ export function createAtmosphere (radius, color, {
       uPlanetR: { value: planetRadius || radius * 0.94 },
       uAtmoR: { value: radius },
       uStrength: { value: strength },
-      uDensity: { value: density }
+      uDensity: { value: density },
+      uBetaR: { value: new THREE.Vector3(betaR[0], betaR[1], betaR[2]) },
+      uBetaM: { value: new THREE.Vector3(betaM[0], betaM[1], betaM[2]) },
+      uBetaA: { value: new THREE.Vector3(betaA[0], betaA[1], betaA[2]) },
+      uScaleH: { value: biome.scaleHeightKm || 8.0 },
+      uTopKm: { value: biome.topKm || 0 },
+      uMieG: { value: biome.mieG || 0.76 },
+      uSkyRGB: { value: new THREE.Vector3(sky[0], sky[1], sky[2]) },
+      uHazeRGB: { value: new THREE.Vector3(haze[0], haze[1], haze[2]) },
+      uCloudTop: { value: (biome.cloud && biome.cloud.topKm) || 0 },
+      uCloudTau: { value: (biome.cloud && biome.cloud.tau) || 0 }
     },
     vertexShader: PLANET_VERT,
     fragmentShader: ATMO_FRAG,
@@ -615,39 +684,14 @@ const clampNum = (v, a, b) => (v < a ? a : v > b ? b : v)
  *  这是"球体浸在气体里"的最强视觉信号——没有它，再好的明暗也像一颗贴纸。
  *  depthTest 必须开着（否则辉光会盖在行星正面）。
  *  环的内沿要和 sprite 的世界尺寸对齐：scale=1.30 时，球轮廓落在贴图半径 1/1.30=0.769 处。 */
+import { limbGlowTexture } from './GlowTexture.js'
+
+/* 行星外晕贴图：half-float 解析剖面（原来的 8-bit canvas 会在暗部拉出同心色阶）。
+   内沿仍对齐球轮廓（贴图半径 0.769R），外沿在 r=1 之前收到 0。 */
 let haloTexCache = null
 export function haloTexture () {
   if (haloTexCache) return haloTexCache
-  const s = 256
-  const c = document.createElement('canvas')
-  c.width = s
-  c.height = s
-  const ctx = c.getContext('2d')
-  const img = ctx.createImageData(s, s)
-  const edge = 0.769
-  const smooth = (a, b, x) => {
-    const t = Math.min(1, Math.max(0, (x - a) / (b - a)))
-    return t * t * (3 - 2 * t)
-  }
-  for (let y = 0; y < s; y++) {
-    for (let x = 0; x < s; x++) {
-      const dx = ((x + 0.5) / s) * 2 - 1
-      const dy = ((y + 0.5) / s) * 2 - 1
-      const r = Math.hypot(dx, dy)
-      const inner = smooth(edge - 0.006, edge + 0.012, r)
-      // 外沿必须在贴图边界（r=1）之前收到 0，否则整个四边形都会亮着——会出现一块方形光斑
-      const outer = 1 - smooth(edge + 0.02, edge + 0.17, r)
-      const a = Math.pow(inner * outer, 1.15) * 0.78
-      const i = (y * s + x) * 4
-      img.data[i] = 255
-      img.data[i + 1] = 255
-      img.data[i + 2] = 255
-      img.data[i + 3] = Math.max(0, Math.min(255, a * 255))
-    }
-  }
-  ctx.putImageData(img, 0, 0)
-  haloTexCache = new THREE.CanvasTexture(c)
-  haloTexCache.colorSpace = THREE.SRGBColorSpace
+  haloTexCache = limbGlowTexture()
   return haloTexCache
 }
 

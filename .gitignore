@@ -41,3 +41,7 @@ docs/qa/
 # ── 空间向量库（LanceDB 落盘目录，编目可随时重建）────────────────
 .spatial-db/
 .lance-test/
+# ── C++ 大气引擎构建产物（可随时重建）──────────────────────────────
+atmosphere/build/
+atmosphere/**/*.o
+atmosphere/**/*.exe

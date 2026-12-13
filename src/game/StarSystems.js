@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { NOISE_GLSL } from './shaders/noise.glsl.js'
 import { TAU, clamp, LY } from './constants.js'
 import { createAtmosphere, createRing, createHalo } from './PlanetVisual.js'
+import { atmoSpecForArchetype, rgbOf } from './AtmoData.js'
 
 /**
  * 星表行星系：在 NASA/Hipparcos 的真实恒星坐标之上，给每颗具名恒星生成
@@ -357,9 +358,16 @@ export class StarSystems {
       mesh.name = p.name
       orbitHolder.add(mesh)
 
-      const atmo = createAtmosphere(p.radius * 1.05, p.atmo, {
+      // 程序化行星按"体型原型"取大气：热木星/海洋行星/熔岩世界各自的 β、标高、
+// 云顶都不同，所以银河里任意一颗行星的大气都不是同一套系数复制出来的。
+      const radiusKm = (p.radiusKm || p.radius * 80)
+      const physical = atmoSpecForArchetype(p.type || (p.gas ? 'gas' : 'rock'), radiusKm, p.tempK || 288)
+      const shellH = physical ? clamp((physical.scaleHeightKm * 3.3) / Math.max(radiusKm, 1), 0.02, 0.22) : 0.05
+      const atmo = createAtmosphere(p.radius * (1 + shellH), physical ? rgbOf(physical.skyRGB) : p.atmo, {
         strength: p.gas ? 0.78 : 0.58,
-        power: p.gas ? 3.0 : 3.4
+        power: p.gas ? 3.0 : 3.4,
+        planetRadius: p.radius,
+        physical
       })
       orbitHolder.add(atmo)
 

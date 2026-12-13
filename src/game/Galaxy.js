@@ -5,26 +5,15 @@ import {
 } from './constants.js'
 import { skyToWorld, colorFromBV } from './sky.js'
 import { RealStars } from './RealStars.js'
+import { starGlowTexture } from './GlowTexture.js'
 
 // 程序化径向渐变贴图：恒星光斑（不落盘）
+// 8-bit canvas 渐变在暗部只有几个色阶，加性混合后就是一圈圈"光晕斑块"；
+// 这里改用 half-float 解析剖面贴图（见 GlowTexture.js）
 let _glow = null
 function glowTexture () {
   if (_glow) return _glow
-  const S = 128
-  const cv = document.createElement('canvas')
-  cv.width = cv.height = S
-  const ctx = cv.getContext('2d')
-  const g = ctx.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2)
-  g.addColorStop(0.0, 'rgba(255,255,255,1)')
-  g.addColorStop(0.045, 'rgba(255,252,246,0.78)')
-  g.addColorStop(0.13, 'rgba(206,228,255,0.34)')
-  g.addColorStop(0.32, 'rgba(150,192,255,0.10)')
-  g.addColorStop(0.62, 'rgba(90,140,220,0.030)')
-  g.addColorStop(1.0, 'rgba(50,100,200,0)')
-  ctx.fillStyle = g
-  ctx.fillRect(0, 0, S, S)
-  _glow = new THREE.CanvasTexture(cv)
-  _glow.colorSpace = THREE.SRGBColorSpace
+  _glow = starGlowTexture()
   return _glow
 }
 
@@ -58,12 +47,15 @@ function coronaTexture () {
 const DISC_VERT = /* glsl */`#include <common>
 #include <logdepthbuf_pars_vertex>
   uniform float uRadius;
+  uniform float uQuadScale;
   varying vec2 vUv;
   void main () {
     vUv = uv;
-    // 视空间铺片：offset 只做平移，不参与旋转，所以永远正对相机
+    // 视空间铺片：offset 只做平移，不参与旋转，所以永远正对相机。
+    // 片子比日面大 uQuadScale 倍：外圈那几圈日冕也画在同一张片里，
+    // 不再用一张巨型 sprite —— sprite 被行星/环挡住时会切出硬边，就是"光晕斑块"。
     vec4 mv = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-    mv.xy += position.xy * uRadius * 2.0;
+    mv.xy += position.xy * uRadius * 2.0 * uQuadScale;
     gl_Position = projectionMatrix * mv;
     #include <logdepthbuf_vertex>
   }
@@ -75,6 +67,7 @@ const DISC_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
   uniform vec3 uColor;
   uniform float uTime;
   uniform float uOpacity;
+  uniform float uQuadScale;
   varying vec2 vUv;
 
   float hash21 (vec2 p) {
@@ -94,10 +87,25 @@ const DISC_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
   void main () {
     #include <logdepthbuf_fragment>
 
-    vec2 q = vUv * 2.0 - 1.0;
+    // q 以"日面半径"为单位：|q|=1 正好是光球边缘，|q|>1 是日冕
+    vec2 q = (vUv * 2.0 - 1.0) * uQuadScale;
+    float r = length(q);
+    if (r > uQuadScale) discard;
+
+    // —— 日冕：和日面同一张片，解析剖面，没有 8-bit 色阶、也没有 sprite 方边 ——
+    if (r > 1.0) {
+      float d = r - 1.0;
+      float a = uOpacity * (0.42 * exp(-d * 3.2) + 0.12 * exp(-d * 1.1));
+      // 外沿 28% 平滑收口：片的边界永远谈不上"被看见"
+      a *= 1.0 - smoothstep(uQuadScale * 0.72, uQuadScale, r);
+      if (a < 0.0015) discard;
+      vec3 c = mix(uColor, vec3(1.0, 0.82, 0.62), 0.5 * exp(-d * 2.2));
+      gl_FragColor = vec4(c * (0.55 + 0.75 * exp(-d * 2.6)), a);
+      #include <colorspace_fragment>
+      return;
+    }
+
     float r2 = dot(q, q);
-    if (r2 > 1.0) discard;
-    float r = sqrt(r2);
 
     // μ = cos(视线与法线夹角)，临边昏暗按 μ^0.55 压暗
     float mu = sqrt(max(0.0, 1.0 - r2));
@@ -176,6 +184,7 @@ export class Galaxy {
       uniforms: {
         uColor: { value: new THREE.Color(0xfff1d8) },
         uRadius: { value: 3000 },
+        uQuadScale: { value: 6.0 },
         uTime: { value: 0 },
         uOpacity: { value: 0 }
       },
@@ -193,19 +202,10 @@ export class Galaxy {
     this.disc.frustumCulled = false
     this.group.add(this.disc)
 
-    this.coronaMat = new THREE.SpriteMaterial({
-      map: coronaTexture(),
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      toneMapped: false,
-      opacity: 0
-    })
-    this.coronaGlow = new THREE.Sprite(this.coronaMat)
-    this.coronaGlow.visible = false
-    this.coronaGlow.renderOrder = 1
-    this.coronaGlow.frustumCulled = false
-    this.group.add(this.coronaGlow)
+    // 日冕已经并进 discMat 的同一张片（DISC_FRAG 里 r>1 的那段）。
+    // 保留空引用，避免 update() 里零散的历史代码踩到 undefined。
+    this.coronaMat = null
+    this.coronaGlow = null
 
     // 真实恒星层（异步加载，失败时保留程序化银河）
     this.realStars = new RealStars(this.group)
@@ -465,20 +465,12 @@ export class Galaxy {
       this.discMat.uniforms.uTime.value = elapsed
       this.discMat.uniforms.uColor.value.setHex(star.color)
       this.discMat.uniforms.uOpacity.value = t
-      // 日冕：直径取日面的 14 倍，淡到只在大面积上叠出一层光
-      const cr = this.discMat.uniforms.uRadius.value * 14
-      this.coronaGlow.visible = true
-      this.coronaGlow.position.copy(star.pos)
-      this.coronaGlow.scale.set(cr, cr, 1)
-      this.coronaMat.color.setHex(star.color)
-      this.coronaMat.opacity = 0.92 * t
       // 光斑要罩住整个日面：贴上去的时候日面本来就该烧得看不清边缘
+      // 片本身有 uQuadScale 倍大（日冕就在同一张片里），所以这里只按日面半径给
       nearGlow = this.discMat.uniforms.uRadius.value * 6.0 * t
     } else {
       this.disc.visible = false
       this.discMat.uniforms.uOpacity.value = 0
-      this.coronaGlow.visible = false
-      this.coronaMat.opacity = 0
     }
 
     for (let i = 0; i < this.stars.length; i++) {

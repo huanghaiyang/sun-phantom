@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { AU, TAU, TIME_SCALE, clamp, UNITS_PER_KM } from './constants.js'
 import { PLANETS, stateAtEpoch, orbitLine } from './OrbitalMechanics.js'
 import { planetTextureSet } from './PlanetTextures.js'
+import { atmoSpec, rgbOf } from './AtmoData.js'
 import { terrainNoise } from './jsNoise.js'
 import {
   createPlanetMaterial, createCloudLayer, createAtmosphere, createRing, createSatellite, createHalo
@@ -176,9 +177,15 @@ export class SolarSystem {
       // 大气散射壳：厚度按真实比例给（地球 6% R，金星 10% R），
       // 它同时是"视线穿越大气的光程"的几何边界，所以不能随便设成 1.045
       const atmoCfg = ATMO[p.id] || { color: 0x446688, strength: 0.6, power: 3, h: 0.05, density: 1 }
-      const atmo = createAtmosphere(radius * (1 + atmoCfg.h), atmoCfg.color, {
+      const physical = atmoSpec(p.id)
+      // 壳的可视厚度取 3.3 个标高：密度剖面把 0..topKm 线性映射到整个壳，
+      // 因此壳太厚会显得稀薄、太薄会糊成一层硬边。没有物理数据时用旧表。
+      const shellH = physical
+        ? clamp((physical.scaleHeightKm * 3.3) / Math.max(p.radiusKm, 1), 0.012, 0.22)
+        : atmoCfg.h
+      const atmo = createAtmosphere(radius * (1 + shellH), physical ? rgbOf(physical.skyRGB) : atmoCfg.color, {
         strength: atmoCfg.strength, power: atmoCfg.power, density: atmoCfg.density,
-        planetRadius: radius
+        planetRadius: radius, physical
       })
       holder.add(atmo)
 
