@@ -7,7 +7,9 @@ import { NOISE_GLSL } from './shaders/noise.glsl.js'
  * 贴图分辨率有限，近距离细节靠 GPU 端的 3D simplex 噪声补（屏幕空间导数做凹凸）。
  */
 
-const PLANET_VERT = /* glsl */`
+const PLANET_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   varying vec2 vUv;
   varying vec3 vN;
   varying vec3 vWP;
@@ -19,10 +21,13 @@ const PLANET_VERT = /* glsl */`
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vWP = wp.xyz;
     gl_Position = projectionMatrix * viewMatrix * wp;
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const PLANET_FRAG = /* glsl */`
+const PLANET_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform sampler2D uMap;
   uniform sampler2D uNormalMap;
@@ -57,6 +62,8 @@ const PLANET_FRAG = /* glsl */`
   }
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec3 N = normalize(vN);
     vec3 V = normalize(cameraPosition - vWP);
     vec3 L = normalize(uSunDir);
@@ -183,7 +190,8 @@ export function createPlanetMaterial ({
   })
 }
 
-const CLOUD_FRAG = /* glsl */`
+const CLOUD_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform sampler2D uMap;
   uniform vec3 uSunDir;
@@ -204,6 +212,8 @@ const CLOUD_FRAG = /* glsl */`
   }
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     float a = texture2D(uMap, vUv).a;
     // 近看时用噪声补出絮状边缘，避免 1024 贴图放大后糊成一团
     float n = fbm3(vObj * uDetailScale);
@@ -254,7 +264,8 @@ export function createCloudLayer (radius, texture, { opacity = 0.9, segments = 1
  *   · 光程薄的地方 → 剩下的就是蓝 → 细窄的蓝色大气弧
  * 这是"真实大气形态"的来源，不是调色调出来的。
  */
-const ATMO_FRAG = /* glsl */`
+const ATMO_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform vec3 uColor;
   uniform vec3 uSunDir;
@@ -267,6 +278,8 @@ const ATMO_FRAG = /* glsl */`
   varying vec3 vWP;
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec3 ro = cameraPosition;
     vec3 rd = normalize(vWP - ro);
     vec3 oc = ro - uCenter;
@@ -357,7 +370,8 @@ export function createAtmosphere (radius, color, {
   return mesh
 }
 
-const RING_FRAG = /* glsl */`
+const RING_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform sampler2D uMap;
   uniform vec3 uSunDir;
@@ -383,6 +397,8 @@ const RING_FRAG = /* glsl */`
   }
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     float ang = vUv.y;                       // 0..1 绕行星一圈
     vec4 t = texture2D(uMap, vec2(vUv.x, 0.5));
     float a = t.a * uOpacity;
@@ -425,7 +441,9 @@ const RING_FRAG = /* glsl */`
 
 // 环颗粒：几千个点把"环是一层平面"变成"环是无数碎块/冰粒"。
 // 只在环附近可见（包围球让 three 自己剔除），几乎没有开销。
-const RING_P_VERT = /* glsl */`
+const RING_P_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   attribute float aSize;
   attribute vec3 aColor;
   varying vec3 vColor;
@@ -438,15 +456,20 @@ const RING_P_VERT = /* glsl */`
     gl_PointSize = clamp(aSize * uPixel / max(d, 1.0), 1.0, 5.0);
     vFade = smoothstep(0.0, 40.0, d) * (1.0 - smoothstep(2400.0, 5200.0, d));
     gl_Position = projectionMatrix * mv;
+	#include <logdepthbuf_vertex>
+
   }
 `
-const RING_P_FRAG = /* glsl */`
+const RING_P_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform vec3 uSunDir;
   uniform float uOpacity;
   varying vec3 vColor;
   varying float vFade;
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec2 q = gl_PointCoord - 0.5;
     float r = length(q);
     if (r > 0.5) discard;

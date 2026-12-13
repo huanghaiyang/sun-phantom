@@ -2,7 +2,9 @@ import * as THREE from 'three'
 import { SUN_RADIUS, TAU, clamp } from './constants.js'
 import { NOISE_GLSL } from './shaders/noise.glsl.js'
 
-const surfaceVert = /* glsl */`
+const surfaceVert = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   varying vec3 vNormalW;
   varying vec3 vPosW;
   varying vec3 vLocal;
@@ -12,10 +14,13 @@ const surfaceVert = /* glsl */`
     vPosW = wp.xyz;
     vNormalW = normalize(mat3(modelMatrix) * normal);
     gl_Position = projectionMatrix * viewMatrix * wp;
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const surfaceFrag = /* glsl */`
+const surfaceFrag = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform float uTime;
   uniform float uActivity;
@@ -48,6 +53,8 @@ const surfaceFrag = /* glsl */`
   }
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec3 p = normalize(vLocal);
     vec3 viewDir = normalize(cameraPosition - vPosW);
     float mu = clamp(dot(normalize(vNormalW), viewDir), 0.0, 1.0);
@@ -102,7 +109,9 @@ const ghostFrag = surfaceFrag
   .replace('uniform float uPhantom;', 'uniform float uPhantom;\n  uniform float uGhostOpacity;')
   .replace('gl_FragColor = vec4(col, 1.0);', 'gl_FragColor = vec4(col * uGhostOpacity, uGhostOpacity);')
 
-const coronaVert = /* glsl */`
+const coronaVert = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   varying vec3 vN;
   varying vec3 vP;
   varying vec3 vLocal;
@@ -114,10 +123,13 @@ const coronaVert = /* glsl */`
     vSunPos = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     vN = normalize(mat3(modelMatrix) * normal);
     gl_Position = projectionMatrix * viewMatrix * wp;
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const coronaFrag = /* glsl */`
+const coronaFrag = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform float uTime;
   uniform float uIntensity;
@@ -128,6 +140,8 @@ const coronaFrag = /* glsl */`
   varying vec3 vSunPos;
   ${NOISE_GLSL}
   void main () {
+	#include <logdepthbuf_fragment>
+
     // 用视线到日心的最近距离（碰撞参数）计算径向衰减，避免球壳边缘露出硬边
     vec3 sunC = vSunPos;                     // 日心世界坐标（幻象会飘移）
     vec3 ro = cameraPosition - sunC;
@@ -156,15 +170,20 @@ const coronaFrag = /* glsl */`
   }
 `
 
-const loopVert = /* glsl */`
+const loopVert = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   varying vec2 vUv;
   void main () {
     vUv = uv;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const loopFrag = /* glsl */`
+const loopFrag = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform vec3 uColor;
   uniform float uProgress;
@@ -172,6 +191,8 @@ const loopFrag = /* glsl */`
   uniform float uHead;
   varying vec2 vUv;
   void main () {
+	#include <logdepthbuf_fragment>
+
     float head = 1.0 - smoothstep(uProgress - uHead, uProgress, vUv.x);
     float tail = smoothstep(0.0, 0.06, vUv.x);
     float a = head * tail * uOpacity;

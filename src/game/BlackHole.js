@@ -17,17 +17,22 @@ import { NOISE_GLSL } from './shaders/noise.glsl.js'
  * 每次穿过赤道面就在那里采样吸积盘。所有量都以 M 为单位，世界尺度由 uM 换算。
  */
 
-const VERT = /* glsl */`
+const VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   uniform vec3 uOrigin;     // 本体的世界位置
   varying vec3 vLocal;
   void main () {
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vLocal = wp.xyz - uOrigin;
     gl_Position = projectionMatrix * viewMatrix * wp;
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const FRAG = /* glsl */`
+const FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform vec3 uCam;        // 相机在本体局部坐标
   uniform vec3 uOrigin;     // 本体的世界位置（顶点着色器共用）
@@ -160,6 +165,8 @@ const FRAG = /* glsl */`
   }
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec3 cam = uCam / uM;
     vec3 pos = vLocal / uM;
     vec3 vel = normalize(pos - cam);

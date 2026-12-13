@@ -51,7 +51,9 @@ function glowTexture (hex) {
 // 岩石材质：没有场景灯也能看清 —— 自带一点半球环境光 + 恒星方向的主光 + 边缘冷光
 // 形状：基础球只在 CPU 上做一次"粗凿"，真正的不规则靠着色器里的逐实例噪声位移，
 // 每块石头的 seed 不同 → 140 块没有两块重样；法线在片元里用屏幕导数取面法线，得到硬棱面。
-const ROCK_VERT = /* glsl */`
+const ROCK_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   attribute float aSeed;
   varying vec3 vN;
   varying vec3 vW;
@@ -115,10 +117,13 @@ const ROCK_VERT = /* glsl */`
     #endif
     vSeed = seed;
     gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const ROCK_FRAG = /* glsl */`
+const ROCK_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform vec3 uColor;
   uniform vec3 uLightDir;
@@ -146,6 +151,8 @@ const ROCK_FRAG = /* glsl */`
   }
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     // 几何法线（位移是低频的，直接沿用球面法线再做一次边缘强化即可，避免面片感）
     vec3 N = normalize(vN);
     vec3 V = normalize(cameraPosition - vW);
@@ -220,7 +227,7 @@ export class AsteroidField {
     // 2) 具名恒星周围的星际环带：约 3/4 的星有，半径避开跃迁落点(1600)
     for (const s of stars) {
       if (rand() > 0.76) continue
-      const r = 2400 + rand() * 2100
+      const r = 1.1 * AU + rand() * 1.6 * AU
       const tiltAxis = new THREE.Vector3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize()
       const tiltQ = new THREE.Quaternion().setFromAxisAngle(tiltAxis, (rand() - 0.5) * 0.9)
       this.clusters.push({
@@ -254,8 +261,8 @@ export class AsteroidField {
         id: 'deep-' + sid++,
         label,
         center: new THREE.Vector3(Math.cos(a) * r, (rand() - 0.5) * GALAXY_RADIUS * 0.03, Math.sin(a) * r),
-        radius: 1600 + rand() * 1500,
-        thickness: 260 + rand() * 380,
+        radius: 2.0e5 + rand() * 4.0e5,
+        thickness: 3.0e4 + rand() * 5.0e4,
         count: 780,
         size: 1.15,
         color: 0x8e8b86,
@@ -321,7 +328,9 @@ export class AsteroidField {
         uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
         uOpacity: { value: 0.92 }
       },
-      vertexShader: /* glsl */`
+      vertexShader: /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
         attribute float aSize;
         varying vec3 vColor;
         uniform float uPixelRatio;
@@ -329,14 +338,19 @@ export class AsteroidField {
           vColor = color;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           gl_Position = projectionMatrix * mv;
+	#include <logdepthbuf_vertex>
+
           gl_PointSize = clamp(aSize * uPixelRatio * (900.0 / max(-mv.z, 1.0)), 1.0, 7.0);
         }
       `,
-      fragmentShader: /* glsl */`
+      fragmentShader: /* glsl */`#include <logdepthbuf_pars_fragment>
+
         precision highp float;
         varying vec3 vColor;
         uniform float uOpacity;
         void main () {
+	#include <logdepthbuf_fragment>
+
           vec2 d = gl_PointCoord - vec2(0.5);
           float a = (1.0 - smoothstep(0.10, 0.5, length(d))) * uOpacity;
           if (a < 0.02) discard;
@@ -440,7 +454,7 @@ export class AsteroidField {
     const c = this._activeCluster
     if (!c || this._activeDist > 9000) { this.rocks.count = 0; return }
 
-    if (shipPos.distanceTo(this._rockAnchor) > 1200) this.rebuildLocalRocks(shipPos, forward)
+    if (shipPos.distanceTo(this._rockAnchor) > 60000) this.rebuildLocalRocks(shipPos, forward)
 
     // 岩石只在带附近才实体化，远处交给点云
     const near = clamp(1 - (this._activeDist - c.radius) / 6000, 0, 1)

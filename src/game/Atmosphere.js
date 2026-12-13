@@ -35,7 +35,9 @@ const ATMO_COLOR = {
 const _FWD = new THREE.Vector3(0, 0, -1)
 const _WHITE = new THREE.Color(0xffffff)
 
-const SHEATH_VERT = /* glsl */`
+const SHEATH_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   varying vec3 vN;
   varying vec3 vWP;
   varying vec3 vObj;
@@ -47,10 +49,13 @@ const SHEATH_VERT = /* glsl */`
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vWP = wp.xyz;
     gl_Position = projectionMatrix * viewMatrix * wp;
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const SHEATH_FRAG = /* glsl */`
+const SHEATH_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform vec3 uHot;
   uniform vec3 uCool;
@@ -94,6 +99,8 @@ const SHEATH_FRAG = /* glsl */`
   }
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec3 N = normalize(vN);
     vec3 V = normalize(cameraPosition - vWP);
     // 0 = 机头，1 = 尾端
@@ -236,7 +243,9 @@ export class Atmosphere {
 
     const mat = new THREE.ShaderMaterial({
       uniforms: { uMap: { value: this.makeGlow() } },
-      vertexShader: /* glsl */`
+      vertexShader: /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
         attribute float aAlpha;
         attribute float aSize;
         varying float vA;
@@ -245,12 +254,17 @@ export class Atmosphere {
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           gl_PointSize = aSize * 300.0 / max(-mv.z, 1.0);
           gl_Position = projectionMatrix * mv;
+	#include <logdepthbuf_vertex>
+
         }
       `,
-      fragmentShader: /* glsl */`
+      fragmentShader: /* glsl */`#include <logdepthbuf_pars_fragment>
+
         uniform sampler2D uMap;
         varying float vA;
         void main () {
+	#include <logdepthbuf_fragment>
+
           vec4 t = texture2D(uMap, gl_PointCoord);
           gl_FragColor = vec4(t.rgb, t.a * vA);
           if (gl_FragColor.a < 0.01) discard;

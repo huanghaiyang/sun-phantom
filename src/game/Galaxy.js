@@ -170,7 +170,9 @@ export class Galaxy {
 
     const mat = new THREE.ShaderMaterial({
       uniforms: { uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) }, uOpacity: { value: 0.86 } },
-      vertexShader: /* glsl */`
+      vertexShader: /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
         attribute float aSize;
         varying vec3 vColor;
         uniform float uPixelRatio;
@@ -178,14 +180,19 @@ export class Galaxy {
           vColor = color;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           gl_Position = projectionMatrix * mv;
+	#include <logdepthbuf_vertex>
+
           gl_PointSize = aSize * uPixelRatio * 1.15;
         }
       `,
-      fragmentShader: /* glsl */`
+      fragmentShader: /* glsl */`#include <logdepthbuf_pars_fragment>
+
         precision highp float;
         varying vec3 vColor;
         uniform float uOpacity;
         void main () {
+	#include <logdepthbuf_fragment>
+
           vec2 d = gl_PointCoord - vec2(0.5);
           float a = (1.0 - smoothstep(0.05, 0.5, length(d))) * uOpacity;
           if (a < 0.015) discard;

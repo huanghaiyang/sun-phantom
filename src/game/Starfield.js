@@ -26,7 +26,9 @@ export function createStarfield (scene) {
 
   const mat = new THREE.ShaderMaterial({
     uniforms: { uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) } },
-    vertexShader: /* glsl */`
+    vertexShader: /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
       attribute float aSize;
       varying vec3 vColor;
       uniform float uPixelRatio;
@@ -34,13 +36,18 @@ export function createStarfield (scene) {
         vColor = color;
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mv;
+	#include <logdepthbuf_vertex>
+
         gl_PointSize = aSize * uPixelRatio * 1.35;
       }
     `,
-    fragmentShader: /* glsl */`
+    fragmentShader: /* glsl */`#include <logdepthbuf_pars_fragment>
+
       precision highp float;
       varying vec3 vColor;
       void main () {
+	#include <logdepthbuf_fragment>
+
         vec2 d = gl_PointCoord - vec2(0.5);
         float a = (1.0 - smoothstep(0.08, 0.5, length(d))) * 0.62;
         if (a < 0.02) discard;
@@ -66,14 +73,19 @@ export function createStarfield (scene) {
       uC: { value: new THREE.Vector3(0.020, 0.105, 0.115) },
       uBand: { value: 1.0 }
     },
-    vertexShader: /* glsl */`
+    vertexShader: /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
       varying vec3 vDir;
       void main () {
         vDir = position;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+	#include <logdepthbuf_vertex>
+
       }
     `,
-    fragmentShader: /* glsl */`
+    fragmentShader: /* glsl */`#include <logdepthbuf_pars_fragment>
+
       precision highp float;
       varying vec3 vDir;
       uniform vec3 uA;
@@ -88,6 +100,8 @@ export function createStarfield (scene) {
         return s;
       }
       void main () {
+	#include <logdepthbuf_fragment>
+
         vec3 d = normalize(vDir);
         float band = exp(-pow(d.y * 2.4, 2.0));
         float n1 = fbm3(d * 2.3 + 3.1);

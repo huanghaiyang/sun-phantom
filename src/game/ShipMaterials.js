@@ -215,13 +215,20 @@ function buildEnvMap (renderer) {
     new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
-      vertexShader: `
+      vertexShader: `#include <common>
+#include <logdepthbuf_pars_vertex>
+
         varying vec3 vP;
-        void main () { vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+        void main () { vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+	#include <logdepthbuf_vertex>
+ }
       `,
-      fragmentShader: `
+      fragmentShader: `#include <logdepthbuf_pars_fragment>
+
         varying vec3 vP;
         void main () {
+	#include <logdepthbuf_fragment>
+
           vec3 d = normalize(vP);
           float up = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
           // 不是"黑色太空"，而是船所处的星云环境：金属反射的就是它。

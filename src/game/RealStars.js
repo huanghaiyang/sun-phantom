@@ -60,7 +60,9 @@ export class RealStars {
 
     const mat = new THREE.ShaderMaterial({
       uniforms: { uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) } },
-      vertexShader: /* glsl */`
+      vertexShader: /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
         attribute float aSize;
         varying vec3 vColor;
         uniform float uPixelRatio;
@@ -68,13 +70,18 @@ export class RealStars {
           vColor = color;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           gl_Position = projectionMatrix * mv;
+	#include <logdepthbuf_vertex>
+
           gl_PointSize = max(1.0, aSize * uPixelRatio * 1.5);
         }
       `,
-      fragmentShader: /* glsl */`
+      fragmentShader: /* glsl */`#include <logdepthbuf_pars_fragment>
+
         precision highp float;
         varying vec3 vColor;
         void main () {
+	#include <logdepthbuf_fragment>
+
           vec2 d = gl_PointCoord - vec2(0.5);
           float r = length(d) * 2.0;
           float core = 1.0 - smoothstep(0.0, 0.40, r);

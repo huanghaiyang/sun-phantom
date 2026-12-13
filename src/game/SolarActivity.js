@@ -17,7 +17,9 @@ function glowTexture () {
   return new THREE.CanvasTexture(c)
 }
 
-const windVert = /* glsl */`
+const windVert = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   attribute vec3 aDir;
   attribute float aSeed;
   uniform float uTime;
@@ -29,15 +31,20 @@ const windVert = /* glsl */`
     vec3 p = aDir * r;
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
+	#include <logdepthbuf_vertex>
+
     gl_PointSize = clamp(2.0 * (260.0 / max(-mv.z, 1.0)), 1.0, 3.5);
     vA = uOpacity * (0.25 + 0.75 * aSeed) * (1.0 - smoothstep(span * 0.55, span, r));
   }
 `
 
-const windFrag = /* glsl */`
+const windFrag = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   varying float vA;
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec2 d = gl_PointCoord - vec2(0.5);
     float a = (1.0 - smoothstep(0.0, 0.5, length(d))) * vA;
     if (a < 0.01) discard;
@@ -45,7 +52,9 @@ const windFrag = /* glsl */`
   }
 `
 
-const cmeVert = /* glsl */`
+const cmeVert = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   attribute vec3 aDir;
   attribute float aSpeed;
   attribute float aSeed;
@@ -61,17 +70,22 @@ const cmeVert = /* glsl */`
     p += vec3(sin(uTime * 1.7 + aSeed * 31.0), cos(uTime * 1.3 + aSeed * 17.0), sin(uTime * 1.1 + aSeed * 11.0)) * (6.0 + uTime * 1.5);
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
+	#include <logdepthbuf_vertex>
+
     gl_PointSize = clamp(uSize * (1.0 + aSeed) * (620.0 / max(-mv.z, 1.0)), 1.0, 5.0);
     vA = uOpacity * (0.35 + 0.65 * aSeed);
     vSeed = aSeed;
   }
 `
 
-const cmeFrag = /* glsl */`
+const cmeFrag = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   varying float vA;
   varying float vSeed;
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec2 d = gl_PointCoord - vec2(0.5);
     float a = (1.0 - smoothstep(0.05, 0.5, length(d))) * vA;
     if (a < 0.01) discard;

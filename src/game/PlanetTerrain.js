@@ -40,7 +40,9 @@ const TERRAIN_GLSL = /* glsl */`
   }
 `
 
-const PATCH_VERT = /* glsl */`
+const PATCH_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   precision highp float;
   uniform mat4 uPatchMat;
   uniform float uExtent;
@@ -84,10 +86,13 @@ const PATCH_VERT = /* glsl */`
     vUp = normalize(mat3(modelMatrix) * vec3(0.0, 1.0, 0.0));
     vN = normalize(mat3(modelMatrix) * nLocal);
     gl_Position = projectionMatrix * viewMatrix * wp;
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const PATCH_FRAG = /* glsl */`
+const PATCH_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform vec3 uSunDir;
   uniform vec3 uSunColor;
@@ -116,6 +121,8 @@ const PATCH_FRAG = /* glsl */`
   ${NOISE_GLSL}
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec3 N = normalize(vN);
     vec3 L = normalize(uSunDir);
     vec3 V = normalize(cameraPosition - vWP);
@@ -211,7 +218,9 @@ const SPRITE_VERT_HEAD = /* glsl */`
   ${TERRAIN_GLSL}
 `
 
-const TREE_VERT = /* glsl */`
+const TREE_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   ${SPRITE_VERT_HEAD}
   uniform vec3 uSunDir;
   void main () {
@@ -241,10 +250,13 @@ const TREE_VERT = /* glsl */`
     vLit = lit;
     vTone = aRand.z;
     gl_Position = projectionMatrix * viewMatrix * wp;
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const TREE_FRAG = /* glsl */`
+const TREE_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform sampler2D uMap;
   uniform vec3 uLeaf;
@@ -253,6 +265,8 @@ const TREE_FRAG = /* glsl */`
   varying float vLit;
   varying float vTone;
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec4 t = texture2D(uMap, vUv);
     if (t.a < 0.42) discard;
     vec3 c = mix(uLeaf, uLeaf2, vTone);
@@ -262,7 +276,9 @@ const TREE_FRAG = /* glsl */`
   }
 `
 
-const ROCK_VERT = /* glsl */`
+const ROCK_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   ${SPRITE_VERT_HEAD}
   uniform vec3 uSunDir;
   varying vec3 vN;
@@ -290,31 +306,41 @@ const ROCK_VERT = /* glsl */`
     vLit = 0.16 + 0.95 * clamp(dot(vN, normalize(uSunDir)), 0.0, 1.0);
     vTone = aRand.z;
     gl_Position = projectionMatrix * viewMatrix * wp;
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const ROCK_FRAG = /* glsl */`
+const ROCK_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform vec3 uRock;
   varying vec2 vUv;
   varying float vLit;
   varying float vTone;
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec3 c = uRock * (0.72 + vTone * 0.55) * vLit;
     gl_FragColor = vec4(c, 1.0);
     #include <colorspace_fragment>
   }
 `
 
-const SKY_VERT = /* glsl */`
+const SKY_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   varying vec3 vDir;
   void main () {
     vDir = position;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const SKY_FRAG = /* glsl */`
+const SKY_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   uniform vec3 uZenith;
   uniform vec3 uHorizon;
@@ -324,6 +350,8 @@ const SKY_FRAG = /* glsl */`
   uniform float uSunHeight;
   varying vec3 vDir;
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec3 d = normalize(vDir);
     float t = pow(clamp(d.y, 0.0, 1.0), 0.62);
     vec3 c = mix(uHorizon, uZenith, t);
@@ -588,6 +616,18 @@ export class PlanetTerrain {
    * 只在高度低于 0.34R 时出现，越高越被大气尘吃掉（uHaze），不会突然"啪"地弹出来。
    */
   update (shipPos, bodies, camera, sunPos, dt) {
+    // 真实尺度（地球半径 1.36e6 u）下，地形补丁的顶点着色器在 1e6 量级的物体坐标上
+    // 采样 snoise，float32 精度已经被吃干，输出会退化成整屏噪点。
+    // 在补齐「行星局部原点 + 相对坐标」之前，先让球壳本体接管近景 ——
+    // 低轨看到的是贴图球而不是噪点，安全可看。
+    if (!this._trueScaleWarned) {
+      this._trueScaleWarned = true
+      console.warn('[terrain] 真实尺度下地形补丁已暂停（float32 精度），近景由球壳接管')
+    }
+    if (this.active) { this.hide(this.active); this.active = null }
+    this.sky.visible = false
+    return
+    /* eslint-disable no-unreachable */
     let best = null
     let bd = Infinity
     for (const b of bodies) {

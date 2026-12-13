@@ -16,7 +16,9 @@ import { createAtmosphere, createRing, createHalo } from './PlanetVisual.js'
 
 const ROMAN = ['b', 'c', 'd', 'e', 'f', 'g']
 
-const PLANET_VERT = /* glsl */`
+const PLANET_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+
   varying vec3 vObj;
   varying vec3 vN;
   varying vec3 vW;
@@ -28,10 +30,13 @@ const PLANET_VERT = /* glsl */`
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vW = wp.xyz;
     gl_Position = projectionMatrix * viewMatrix * wp;
+	#include <logdepthbuf_vertex>
+
   }
 `
 
-const PLANET_FRAG = /* glsl */`
+const PLANET_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+
   precision highp float;
   varying vec3 vObj;
   varying vec3 vN;
@@ -57,6 +62,8 @@ const PLANET_FRAG = /* glsl */`
   }
 
   void main () {
+	#include <logdepthbuf_fragment>
+
     vec3 N = normalize(vN);
     vec3 V = normalize(cameraPosition - vW);
     vec3 L = normalize(uSunDir);

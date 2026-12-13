@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { AU, TAU, TIME_SCALE, clamp } from './constants.js'
+import { AU, TAU, TIME_SCALE, clamp, UNITS_PER_KM } from './constants.js'
 import { PLANETS, stateAtEpoch, orbitLine } from './OrbitalMechanics.js'
 import { planetTextureSet } from './PlanetTextures.js'
 import { terrainNoise } from './jsNoise.js'
@@ -7,13 +7,13 @@ import {
   createPlanetMaterial, createCloudLayer, createAtmosphere, createRing, createSatellite, createHalo
 } from './PlanetVisual.js'
 
-// 真实表面重力（m/s²，NASA 行星事实表）。游戏里按「地球表面 = 0.95 u/s²」等比换算，
-// 于是近地轨道的圆轨道速度约 11 u/s、逃逸速度 15 u/s —— 落在飞船 0—95 u/s 的可玩区间里。
+// 真实表面重力（m/s²，NASA 行星事实表），按 1 u ≈ 4.6875 m 换成 u/s²。
+// 地球 9.807 m/s² → 2.092 u/s²，μ = 3.87e12 u³/s²，3.2R 圆轨道速度 ≈ 943 u/s。
 const G_REAL = {
   mercury: 3.70, venus: 8.87, earth: 9.807, mars: 3.71,
   jupiter: 24.79, saturn: 10.44, uranus: 8.69, neptune: 11.15
 }
-const G_SURF_EARTH = 0.95
+const G_SURF_EARTH = 9.807 * UNITS_PER_KM / 1000   // 9.807 m/s² → u/s²
 
 /**
  * 视觉半径：真实比例下地球只有 1.3 个世界单位（比飞船还小），
@@ -110,7 +110,7 @@ const DETAIL = {
 /** 云层只给有浓密大气的行星 */
 const CLOUDS = { earth: 1.014, venus: 1.006 }
 
-export const EARTH_RADIUS_UNITS = VISUAL_RADIUS.earth
+export const EARTH_RADIUS_UNITS = 6371 * UNITS_PER_KM
 
 export class SolarSystem {
   constructor (scene) {
@@ -124,7 +124,7 @@ export class SolarSystem {
     const tex = planetTextureSet()
 
     for (const p of PLANETS) {
-      const radius = VISUAL_RADIUS[p.id] || 80
+      const radius = p.radiusKm * UNITS_PER_KM   // 真实半径，无视觉放大
       const holder = new THREE.Group()
       holder.name = p.id
       this.group.add(holder)
@@ -350,15 +350,8 @@ export class SolarSystem {
       if (rel < nrel) { nrel = rel; nd = d; nearest = b }
     }
     for (const b of this.bodies) {
-      let target = 1
-      // 每颗行星各自判断，不再只让"最近的那一颗"长 —— 金星和地球的最近距比两者半径
-      // 之和大不了多少，按最近选会让真正要落的那颗永远轮不到。
-      const rel = b._dist / Math.max(b.radius, 1)
-      if (rel < 3.0) {
-        const t = clamp((3.0 - rel) / 1.6, 0, 1)
-        const s = t * t * (3 - 2 * t)
-        target = 1 + 1.45 * s
-      }
+      // 真实比例：不再做任何视觉放大。飞船靠近时星球变大，纯粹来自透视与几何。
+      const target = 1
       const k = 1 - Math.exp(-dt * 2.4)
       b.scaleK += (target - b.scaleK) * k
       b.holder.scale.setScalar(b.scaleK)
@@ -383,8 +376,9 @@ export class SolarSystem {
       au.uAtmoR.value = b.dispRadius * (1 + (b.atmoH || 0.05))
 
       // 进到壳里面还画这层球 = 整屏白雾（射线从内部出发，光程是整条弦）。
-      // 低空由 PlanetTerrain 的天空穹顶接管，这里必须让位。
-      const insideAtmo = nd < b.dispRadius * (1 + (b.atmoH || 0)) * 1.01
+      // 真实尺度下半径 1.36e6，1.5R 处的光程已经长到让 raymarch 精度崩掉（整屏噪点），
+      // 所以贴到 1.75R 以内就把这层让给地表天空穹顶。
+      const insideAtmo = nd < b.dispRadius * 1.75
       b.atmo.visible = tier >= 1 && !insideAtmo
 
       // 光晕是加性混合的大 Sprite，机位进到光晕里面会把整屏刷成灰雾，

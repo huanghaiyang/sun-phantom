@@ -92,6 +92,7 @@ export class Game {
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
       antialias: true,
+      logarithmicDepthBuffer: true,
       powerPreference: 'high-performance',
       alpha: false
     })
@@ -118,7 +119,7 @@ export class Game {
     this.scene = new THREE.Scene()
     this.scene.background = new THREE.Color(0x01020a)
 
-    this.camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.1, 120000)
+    this.camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.1, 3e12)
     this.camera.position.set(0, 40, 200)
 
     // 微弱环境光，保证暗面细节可读
@@ -143,10 +144,10 @@ export class Game {
 
     this.sun = new Sun(this.scene)
     this.solarSystem = new SolarSystem(this.scene)
-    // 银河系中心 · 人马座 A*：4×10⁶ M☉，放在银道面里、尺度压缩后 3.4 万单位外
+    // 银河系中心 · 人马座 A*：放在银道面里、银河盘半径 37% 处
     this.blackHole = new BlackHole(this.scene, {
-      position: new THREE.Vector3(0.56, 0.05, -0.83).normalize().multiplyScalar(34000),
-      rs: 150,
+      position: new THREE.Vector3(0.56, 0.05, -0.83).normalize().multiplyScalar(0.37 * GALAXY_RADIUS),
+      rs: 2.5e10,
       tilt: 0.42
     })
     this.atmosphere = new Atmosphere(this.scene, this.camera)
@@ -172,7 +173,7 @@ export class Game {
     this.warpFX = new WarpFX(this.scene)
     this.skirmish = new Skirmish(this.scene, {
       onFire: (pos) => {
-        if (pos.distanceTo(this.ship.position) < 2200) this.audio.blip(320 + Math.random() * 260, 0.05, 'square', 0.022)
+        if (pos.distanceTo(this.ship.position) < 60000) this.audio.blip(320 + Math.random() * 260, 0.05, 'square', 0.022)
       },
       onKill: (pos, faction, byPlayer) => {
         const d = pos.distanceTo(this.ship.position)
@@ -764,7 +765,7 @@ export class Game {
   // ── 跃迁 ──────────────────────────────────────────────────────────────
   // 返回 true 表示这次抵达是新恒星（调用方据此合并提示）
   checkStarArrival (near, fromJump = false) {
-    if (!near || !near.star || near.dist > 2600) return false
+    if (!near || !near.star || near.dist > 2.2 * AU) return false
     if (this.galaxy.visited.has(near.star.id)) return false
     this.galaxy.visited.add(near.star.id)
     this.state.visited = this.galaxy.visited.size
@@ -1373,7 +1374,7 @@ export class Game {
     let rockLock = null
     const a = this.asteroids
     if (!target && a && a.solids && a.solids.length) {
-      let bd = 1600
+      let bd = 60000
       for (const sol of a.solids) {
         const to = sol.pos.clone().sub(s.position)
         const d = to.length() - sol.r
