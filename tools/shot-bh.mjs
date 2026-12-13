@@ -48,8 +48,8 @@ await page.evaluate(() => {
 
 for (const [file, dist, x, y, z] of [
   ['docs/41-银心黑洞.png', 9000, 0.20, 0.30, 0.93],
-  ['docs/42-黑洞近观.png', 2600, 0.10, 0.16, 0.98],
-  ['docs/43-吸积盘侧影.png', 1750, 0.03, 0.05, 1.0],
+  ['docs/42-黑洞近观.png', 3800, 0.10, 0.16, 0.98],
+  ['docs/43-吸积盘侧影.png', 2450, 0.03, 0.05, 1.0],
   ['docs/44-远距定位.png', 30000, 0.30, 0.20, 0.93]
 ]) {
   const info = await page.evaluate(([d, a, b, c]) => window.__bhShot(d, a, b, c), [dist, x, y, z])
@@ -59,4 +59,5 @@ for (const [file, dist, x, y, z] of [
 }
 console.log('ERRORS', JSON.stringify(errors))
 await browser.close()
+
 

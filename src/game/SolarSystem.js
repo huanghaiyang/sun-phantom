@@ -7,6 +7,14 @@ import {
   createPlanetMaterial, createCloudLayer, createAtmosphere, createRing, createSatellite, createHalo
 } from './PlanetVisual.js'
 
+// 真实表面重力（m/s²，NASA 行星事实表）。游戏里按「地球表面 = 0.95 u/s²」等比换算，
+// 于是近地轨道的圆轨道速度约 11 u/s、逃逸速度 15 u/s —— 落在飞船 0—95 u/s 的可玩区间里。
+const G_REAL = {
+  mercury: 3.70, venus: 8.87, earth: 9.807, mars: 3.71,
+  jupiter: 24.79, saturn: 10.44, uranus: 8.69, neptune: 11.15
+}
+const G_SURF_EARTH = 0.95
+
 /**
  * 视觉半径：真实比例下地球只有 1.3 个世界单位（比飞船还小），
  * 这里以「地球 = 1」的真实半径比做基准，只对气态巨行星做压缩：
@@ -217,9 +225,14 @@ export class SolarSystem {
         posAU: 0,
         terrainCfg: SURFACE[p.id] || null,
         spin: Math.random() * TAU,
-        cloudSpin: Math.random() * TAU
+        cloudSpin: Math.random() * TAU,
+        // 重力：μ = g₀·R²。用视觉半径算，所以挡板、地表高度与引力用的是同一把尺子。
+        gSurf: G_SURF_EARTH * (G_REAL[p.id] || 1) / 9.807,
+        gReal: G_REAL[p.id] || 9.807,
+        mu: 0
       }
       this.bodies.push(body)
+      body.mu = body.gSurf * radius * radius
 
       // 地球：地月系统 + 近地轨道卫星群
       if (p.id === 'earth') this.buildEarthOrbit(body, tex, radius)
@@ -327,16 +340,22 @@ export class SolarSystem {
   updateApproach (shipPos, dt) {
     let nearest = null
     let nd = Infinity
+    let nrel = Infinity
     for (const b of this.bodies) {
       const d = shipPos.distanceTo(b.holder.position)
       b._dist = d
-      if (d < nd) { nd = d; nearest = b }
+      // 按「离表面多远 / 自身半径」选，不按绝对距离 ——
+      // 否则地球旁边的月球会把"最近天体"抢走，地球就永远长不起来。
+      const rel = d / Math.max(b.radius, 1)
+      if (rel < nrel) { nrel = rel; nd = d; nearest = b }
     }
     for (const b of this.bodies) {
       let target = 1
-      if (b === nearest) {
-        const R = b.radius
-        const t = clamp((12 - nd / R) / 9, 0, 1)
+      // 每颗行星各自判断，不再只让"最近的那一颗"长 —— 金星和地球的最近距比两者半径
+      // 之和大不了多少，按最近选会让真正要落的那颗永远轮不到。
+      const rel = b._dist / Math.max(b.radius, 1)
+      if (rel < 3.0) {
+        const t = clamp((3.0 - rel) / 1.6, 0, 1)
         const s = t * t * (3 - 2 * t)
         target = 1 + 1.45 * s
       }
@@ -431,10 +450,65 @@ export class SolarSystem {
     return best
   }
 
+  /**
+   * 真实引力场：每颗行星按 μ = g₀·R² 给出 1/r² 加速度，叠加后返回合矢量与主导天体。
+   * 近地轨道的圆轨道速度 ≈ √(μ/r) ≈ 11 u/s，逃逸速度 ≈ 15 u/s ——
+   * 也就是说关掉推进真的会掉下去，而 95 u/s 的极速能轻松甩开。
+   */
+  gravityAt (pos, out) {
+    out.set(0, 0, 0)
+    let bestA = 0
+    let best = null
+    for (const b of this.bodies) {
+      const c = b.holder.position
+      const dx = c.x - pos.x, dy = c.y - pos.y, dz = c.z - pos.z
+      const d2 = dx * dx + dy * dy + dz * dz
+      const R = b.dispRadius || b.radius
+      if (d2 > R * R * 160 || d2 < 1e-6) continue
+      const d = Math.sqrt(d2)
+      const a = Math.min(b.mu / Math.max(d2, R * R * 0.16), 8)
+      out.x += (dx / d) * a
+      out.y += (dy / d) * a
+      out.z += (dz / d) * a
+      if (a > bestA) { bestA = a; best = b }
+    }
+    return { a: bestA, body: best, total: out.length() }
+  }
+
+  /**
+   * 局部参考系：靠近某颗行星时，把它的轨道速度当成"地面在动"。
+   * k 在 2.2R 内为 1、5.5R 外为 0，中间平滑过渡 —— 相当于飞船挂进了行星的坐标系。
+   */
+  localFrame (pos, out) {
+    let best = null
+    let bestR = 1e9
+    for (const b of this.bodies) {
+      const R = b.dispRadius || b.radius
+      const d = pos.distanceTo(b.holder.position) / R
+      if (d < bestR) { bestR = d; best = b }
+    }
+    if (!best || !best.vel) { out.set(0, 0, 0); return 0 }
+    const t = clamp((bestR - 12) / 8, 0, 1)
+    const k = 1 - t * t * (3 - 2 * t)
+    out.copy(best.vel).multiplyScalar(k)
+    return k
+  }
+
   update (days, dt) {
     this.elapsed += dt
     for (const b of this.bodies) {
       const pos = stateAtEpoch(b.data, days)
+      // 行星自身速度：给飞船搭一个"随行星一起动"的参考系。
+      // 不然以 5.8 天/秒的时间流速，地球以 120 u/s 沿轨道跑，而飞船极速才 95 u/s ——
+      // 根本追不上，更不可能绕它转。
+      if (b.prevPos) {
+        b.vel = b.vel || new THREE.Vector3()
+        b.vel.copy(pos).sub(b.prevPos).multiplyScalar(dt > 1e-5 ? 1 / dt : 0)
+      } else {
+        b.prevPos = pos.clone()
+        b.vel = new THREE.Vector3()
+      }
+      b.prevPos.copy(pos)
       b.holder.position.copy(pos)
       b.posAU = pos.length() / AU
 

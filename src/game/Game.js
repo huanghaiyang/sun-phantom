@@ -146,7 +146,7 @@ export class Game {
     // 银河系中心 · 人马座 A*：4×10⁶ M☉，放在银道面里、尺度压缩后 3.4 万单位外
     this.blackHole = new BlackHole(this.scene, {
       position: new THREE.Vector3(0.56, 0.05, -0.83).normalize().multiplyScalar(34000),
-      rs: 90,
+      rs: 150,
       tilt: 0.42
     })
     this.atmosphere = new Atmosphere(this.scene, this.camera)
@@ -1185,6 +1185,66 @@ export class Game {
     // 大气突入：几何判定 + 热流/阻力/结构应力 + 激波与等离子特效
     this.updateAtmosphere(dt, warping)
 
+    // 真实引力：行星按 μ/r² 拽飞船。关掉推进是真的会往下掉，
+    // 近地轨道圆速度约 11 u/s、逃逸 15 u/s，全在可玩区间里。
+    if (!this.gravVec) this.gravVec = new THREE.Vector3()
+    if (!this.frameVec) this.frameVec = new THREE.Vector3()
+    if (!this.gravVel) this.gravVel = new THREE.Vector3()
+    if (s.alive && !warping) {
+      // 局部参考系：贴着行星飞时跟着它一起公转，否则行星一秒钟跑 120 u，
+      // 比飞船极速还快，永远追不上（更不可能绕转）。
+      const fk = this.solarSystem.localFrame(s.position, this.frameVec)
+      if (fk > 0.001) s.position.addScaledVector(this.frameVec, dt)
+
+      const g = this.solarSystem.gravityAt(s.position, this.gravVec)
+      // 重力单独攒一份"惯性速度"，不写进飞行辅助管的 velocity ——
+      // 否则辅助会在半秒内把它刹车到 0，人就永远掉不下去、也绕不起来。
+      if (g.total > 2e-3) {
+        this.gravVel.addScaledVector(this.gravVec.normalize(), g.total * dt)
+        if (this.gravVel.length() > 55) this.gravVel.setLength(55)
+      } else {
+        this.gravVel.multiplyScalar(Math.max(0, 1 - dt * 1.5))
+      }
+      // 推杆点火时，推力顺带修正轨道（不然玩家没有脱离引力井的手段）
+      if (s.throttle > 0.05) this.gravVel.multiplyScalar(Math.max(0, 1 - dt * 0.8))
+      s.position.addScaledVector(this.gravVel, dt)
+
+      // 引力捕获：相对行星的速度低于逃逸速度，就再也跑不掉了。
+      // 这里报的是"相对量"（玩家速度 + 惯性 − 随动参考系），不是世界坐标速度。
+      let gravInfo = null
+      if (g.body) {
+        const mu = g.body.mu
+        const r = Math.max(1, s.position.distanceTo(g.body.holder.position))
+        const vEsc = Math.sqrt(2 * mu / r)
+        if (!this._relVel) this._relVel = new THREE.Vector3()
+        const rel = this._relVel.copy(s.velocity).add(this.gravVel)
+        const sp = rel.length()
+        const bound = sp < vEsc * 0.985
+        // 远地点：a = 1/(2/r - v²/μ)，取 2a - r
+        const inv = 2 / r - (sp * sp) / mu
+        const apo = inv > 1e-9 ? (2 / inv - r) / (g.body.dispRadius || g.body.radius) : 99
+        gravInfo = {
+          a: g.total,
+          name: g.body.data.name,
+          real: g.body.gReal,
+          dist: r / (g.body.dispRadius || g.body.radius),
+          bound,
+          vEsc,
+          apo: Math.max(1, Math.min(99, apo)),
+          sp
+        }
+        if (bound && !this._wasBound) {
+          this.alert(`引力捕获 — ${g.body.data.name}。你已经逃不掉了，剩下的只有轨道和点火。`, 'info')
+        }
+        this._wasBound = bound
+      } else {
+        this._wasBound = false
+      }
+      this.state.gravity = gravInfo
+    } else {
+      this.state.gravity = null
+    }
+
     // 设定航向：自动对准（必须在 ship.update 之后，才能覆盖本帧姿态）
     this.updateHeading(dt, pitch, yaw, warping)
 
@@ -1478,6 +1538,17 @@ export class Game {
     const s = this.ship
     const q = s.root.quaternion
 
+    // 脚下天体占视野的比例：R / d。贴地时接近 1，远在轨道上接近 0。
+    let fill = 0
+    for (const b of this.solarSystem.bodies) {
+      const d = s.position.distanceTo(b.holder.position)
+      const R = b.dispRadius || b.radius
+      if (d < R * 8) fill = Math.max(fill, R / Math.max(d, R * 0.55))
+    }
+    const fillK = clamp((fill - 0.22) / 0.5, 0, 1)
+    const target = fillK * fillK * (3 - 2 * fillK)
+    this.planetFill = (this.planetFill || 0) + (target - (this.planetFill || 0)) * (1 - Math.exp(-dt * 2.6))
+
     if (this.camMode === 'cockpit') {
       // 驾驶舱视角：隐藏外部船体，避免机壳内表面糊住视野
       s.root.visible = false
@@ -1488,7 +1559,12 @@ export class Game {
       s.root.visible = true
       // 位置刚性挂在船尾，不做 lerp：位置一旦滞后，船相对相机就在动，
       // 朝向再怎么算也会让船漂出准心。这里相机位置每帧精确等于「船 + 船体系偏移」。
-      const off = new THREE.Vector3(0, 4.0, 18.5).applyQuaternion(q)
+      //
+      // 镜头会随「脚下这颗天体占了多少视野」自动后拉：贴在行星表面时拉到 3.6 倍，
+      // 飞船在画面里缩成一个点——否则一艘 6 单位长的船配 700 单位半径的行星，
+      // 看起来永远像飞机贴着地球仪飞。
+      const zoom = 1 + 2.6 * this.planetFill
+      const off = new THREE.Vector3(0, 4.0 * zoom * 1.1, 18.5 * zoom).applyQuaternion(q)
       const target = s.position.clone().add(off)
       this.camPos = target
       this.camera.position.copy(target)

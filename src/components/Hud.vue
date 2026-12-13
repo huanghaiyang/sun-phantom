@@ -219,6 +219,15 @@ const warpVeil = computed(() => {
         <span>已探访</span>
         <span style="color: #7dffb0">{{ s.visited }}/{{ s.totalStars }} · 跃迁 {{ s.jumps }} 次</span>
       </div>
+      <div class="warp-sky" v-if="s.gravity && s.gravity.a > 0.02" style="margin-top: 2px">
+        引力 {{ s.gravity.a.toFixed(2) }} u/s² · {{ s.gravity.name }} {{ s.gravity.real.toFixed(2) }} m/s²
+      </div>
+      <div class="warp-sky" v-if="s.gravity && s.gravity.bound" style="margin-top: 2px; color: #8fe3ff">
+        已捕获 · {{ s.gravity.name }} · 远地点 {{ s.gravity.apo.toFixed(2) }} R · 逃逸需 {{ s.gravity.vEsc.toFixed(1) }} u/s
+      </div>
+      <div class="warp-sky" v-else-if="s.gravity && s.gravity.a > 0.02" style="margin-top: 2px; color: #ffb36b">
+        双曲线掠过 · 逃逸速度 {{ s.gravity.vEsc.toFixed(1) }} u/s
+      </div>
       <div class="gauge-head" v-if="s.bh && s.bh.dist < 30000" style="margin-top: 8px; justify-content: space-between;">
         <span>人马座 A* · 银心</span>
         <span :style="{ color: s.bh.dist < s.bh.rs * 30 ? '#ffb36b' : '#c9b7ff' }">
