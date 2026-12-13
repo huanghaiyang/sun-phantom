@@ -381,6 +381,15 @@ export class SolarSystem {
       const insideAtmo = nd < b.dispRadius * 1.75
       b.atmo.visible = tier >= 1 && !insideAtmo
 
+      // 云壳在 1.012R（约 76 km 高），低轨时它会占满整个视野变成一张白毯。
+      // 越贴近越薄，让地表/大陆透出来 —— 相当于"钻进了云层底部"。
+      if (b.clouds) {
+        if (b.cloudBase === undefined) b.cloudBase = b.clouds.material.uniforms.uOpacity.value
+        const cr = nd / Math.max(b.dispRadius, 1)
+        const cfade = clamp((cr - 1.06) / 0.39, 0.16, 1)
+        b.clouds.material.uniforms.uOpacity.value = b.cloudBase * cfade
+      }
+
       // 光晕是加性混合的大 Sprite，机位进到光晕里面会把整屏刷成灰雾，
       // 所以越贴近行星，外晕越淡
       if (b.halo) {

@@ -616,13 +616,15 @@ export class PlanetTerrain {
    * 只在高度低于 0.34R 时出现，越高越被大气尘吃掉（uHaze），不会突然"啪"地弹出来。
    */
   update (shipPos, bodies, camera, sunPos, dt) {
-    // 真实尺度（地球半径 1.36e6 u）下，地形补丁的顶点着色器在 1e6 量级的物体坐标上
-    // 采样 snoise，float32 精度已经被吃干，输出会退化成整屏噪点。
-    // 在补齐「行星局部原点 + 相对坐标」之前，先让球壳本体接管近景 ——
-    // 低轨看到的是贴图球而不是噪点，安全可看。
+    // 真实尺度（地球半径 1.36e6 u）下，地形补丁的顶点/片元着色器都在 1e6 量级的
+    // 物体坐标上工作：uAmp 到了 1e4、uExtent 到了 1e6，float32 只剩几位有效数字，
+    // 结果是整屏低频色块（实测 docs/80-b）而不是山脊与地平线。
+    // 在补齐「行星局部原点 + 相对坐标 + 按 uExtent 归一化的噪声频率」之前，
+    // 近景交给球壳 + 云层，至少是干净的地球/火星贴图。
+    // 对应待办：#26 地表补丁改为行星局部坐标。
     if (!this._trueScaleWarned) {
       this._trueScaleWarned = true
-      console.warn('[terrain] 真实尺度下地形补丁已暂停（float32 精度），近景由球壳接管')
+      console.warn('[terrain] 真实尺度下地形补丁暂停（float32 精度），近景由球壳接管')
     }
     if (this.active) { this.hide(this.active); this.active = null }
     this.sky.visible = false

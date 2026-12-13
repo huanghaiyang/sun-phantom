@@ -218,7 +218,9 @@ const CLOUD_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
     // 近看时用噪声补出絮状边缘，避免 1024 贴图放大后糊成一团
     float n = fbm3(vObj * uDetailScale);
     float n2 = fbm3(vObj * uDetailScale * 3.3 + 17.0);
-    a = smoothstep(0.16, 0.84, a * 1.0 + n * 0.34 + n2 * 0.16);
+    // 真实尺度下云层半径 1.36e6，同样的阈值会让整颗星球糊成一张白毯，
+    // 阈值抬高一点让云带之间露出地表（低轨能看见大陆，而不是一面墙）
+    a = smoothstep(0.30, 0.92, a * 1.0 + n * 0.26 + n2 * 0.12);
     if (a < 0.006) discard;
     vec3 N = normalize(vN);
     vec3 V = normalize(cameraPosition - vWP);
