@@ -745,60 +745,65 @@ function makeRingTexture () {
   const ctx = canvas.getContext('2d')
   const img = ctx.createImageData(w, h)
   const d = img.data
-  // 环的成分分区（按半径比例）：内侧 C 环尘埃 / B 环水冰 / 卡西尼缝 / A 环冰岩混合 / F 环细尘
-  // 每个区段给出基色 —— 冰偏冷白，岩偏暖灰褐，尘埃偏淡金，这样近看能分辨出"这一段是冰，那一段是碎石"
-  const zones = [
-    { to: 0.06, col: [176, 168, 156], kind: 0.0 },   // 尘埃
-    { to: 0.24, col: [214, 206, 196], kind: 0.35 },
-    { to: 0.58, col: [246, 248, 255], kind: 1.0 },   // 主冰环
-    { to: 0.64, col: [120, 116, 112], kind: 0.2 },   // 卡西尼缝
-    { to: 0.90, col: [226, 218, 204], kind: 0.6 },   // 冰岩混合
-    { to: 1.00, col: [196, 184, 168], kind: 0.1 }    // 外缘细尘
+
+  // 环剖面：r 归一化半径 / a 光学厚度 / c 基色 / kind 成分（0 尘埃 → 1 纯水冰）。
+  // 用"表 + 平滑插值"，不再用分段 if —— 分段会在每个分界上留下一圈硬边，
+  // 近看就是一环套一环的梯田。表里的点同时给出 C 环、B 环、卡西尼缝、
+  // 恩克缝这些真实结构，插值之后过渡是连续的。
+  const tab = [
+    { r: 0.000, a: 0.050, c: [150, 142, 132], kind: 0.00 },
+    { r: 0.060, a: 0.075, c: [176, 168, 156], kind: 0.00 },  // C 环：尘埃
+    { r: 0.140, a: 0.230, c: [202, 195, 184], kind: 0.20 },
+    { r: 0.240, a: 0.440, c: [216, 208, 198], kind: 0.40 },
+    { r: 0.400, a: 0.830, c: [240, 243, 250], kind: 0.88 },  // B 环：水冰
+    { r: 0.520, a: 0.965, c: [249, 251, 255], kind: 1.00 },
+    { r: 0.560, a: 0.885, c: [244, 246, 252], kind: 1.00 },
+    { r: 0.600, a: 0.040, c: [ 98,  94,  90], kind: 0.10 },  // 卡西尼缝
+    { r: 0.645, a: 0.520, c: [218, 212, 200], kind: 0.55 },
+    { r: 0.740, a: 0.705, c: [230, 222, 208], kind: 0.62 },  // A 环：冰岩混合
+    { r: 0.838, a: 0.340, c: [220, 212, 198], kind: 0.50 },
+    { r: 0.852, a: 0.055, c: [108, 102,  96], kind: 0.15 },  // 恩克缝
+    { r: 0.872, a: 0.300, c: [218, 210, 196], kind: 0.45 },
+    { r: 0.940, a: 0.180, c: [202, 192, 178], kind: 0.25 },
+    { r: 1.000, a: 0.008, c: [186, 176, 164], kind: 0.10 }   // F 环细尘
   ]
-  const zoneAt = (r) => {
-    let prev = 0
-    for (let k = 0; k < zones.length; k++) {
-      if (r < zones[k].to) {
-        return { z: zones[k], a: prev, b: zones[k].to }
+  const profile = (r) => {
+    for (let k = 0; k < tab.length - 1; k++) {
+      const p0 = tab[k]
+      const p1 = tab[k + 1]
+      if (r <= p1.r || k === tab.length - 2) {
+        const t = smoothstep(p0.r, p1.r, r)
+        return {
+          a: mix(p0.a, p1.a, t),
+          kind: mix(p0.kind, p1.kind, t),
+          c: [mix(p0.c[0], p1.c[0], t), mix(p0.c[1], p1.c[1], t), mix(p0.c[2], p1.c[2], t)]
+        }
       }
-      prev = zones[k].to
     }
-    return { z: zones[zones.length - 1], a: prev, b: 1 }
+    return { a: 0, kind: 0.5, c: [200, 200, 200] }
   }
+
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const r = x / (w - 1)
-      const { z, a: zs, b: ze } = zoneAt(r)
-      const local = (r - zs) / Math.max(1e-4, ze - zs)
+      const s = profile(r)
 
-      // 光学厚度：主冰环最厚，缝里几乎为零
-      let a = 0
-      if (r < 0.06) a = 0.06
-      else if (r < 0.24) a = mix(0.10, 0.44, smoothstep(0.06, 0.24, r))
-      else if (r < 0.58) a = mix(0.58, 0.97, smoothstep(0.24, 0.50, r))
-      else if (r < 0.64) a = 0.03
-      else if (r < 0.90) a = mix(0.64, 0.28, smoothstep(0.64, 0.90, r))
-      else a = mix(0.16, 0.015, smoothstep(0.90, 1.0, r))
+      // 起伏噪声的频率必须留在可采样范围内：2048 个纹素下，每周期少于约 4 个
+      // 纹素的噪声烘出来就是阶梯状色块（之前 r*5200 那条就是这么糊的）。
+      // 超过这个频率的细节交给 RING_FRAG 里逐像素算。
+      const n = noise2(r * 150, 0.5) * 0.55 + noise2(r * 520, 3.5) * 0.45
+      let a = s.a * (0.62 + n * 0.76)
+      a *= 0.90 + noise2(r * 980, 11.3) * 0.20
+      a *= smoothstep(0.0, 0.010, r) * (1.0 - smoothstep(0.985, 1.0, r))
 
-      // 细密环缝：低频起伏 + 高频密集的窄缝（真实环里有成千上万条）
-      const n = noise2(r * 220, 0.5) * 0.5 + noise2(r * 900, 3.5) * 0.5
-      a *= 0.55 + n * 0.78
-      const fine = noise2(r * 5200, 11.3)
-      a *= 0.80 + fine * 0.42
-      if (r > 0.60 && r < 0.66) a *= 0.14
-      // 恩克缝：A 环里的一条窄黑带
-      if (r > 0.845 && r < 0.856) a *= 0.10
-      // 内缘和外缘羽化，避免一刀切的硬边
-      a *= smoothstep(0.0, 0.012, r) * (1.0 - smoothstep(0.985, 1.0, r))
-
-      // 冰 / 岩 / 尘的混合：用同一套噪声决定颗粒成分，让同一环带内也有斑块
-      const grain = noise2(r * 3200, 7.7)
-      const dusty = 1.0 - z.kind
-      const icy = z.kind * clamp01(grain * 1.6 - 0.2)
+      // 冰 / 岩 / 尘的混合：同一环带内也有斑块，冰亮、尘暗
+      const grain = noise2(r * 760, 7.7)
+      const dusty = 1.0 - s.kind
+      const icy = s.kind * clamp01(grain * 1.5 - 0.15)
       const col = [
-        z.col[0] * (0.86 + grain * 0.3) * (0.72 + icy * 0.36) + 34 * dusty,
-        z.col[1] * (0.86 + grain * 0.3) * (0.74 + icy * 0.30) + 26 * dusty,
-        z.col[2] * (0.86 + grain * 0.3) * (0.80 + icy * 0.22)
+        s.c[0] * (0.90 + grain * 0.16) * (0.80 + icy * 0.26) + 18 * dusty,
+        s.c[1] * (0.90 + grain * 0.16) * (0.82 + icy * 0.22) + 14 * dusty,
+        s.c[2] * (0.90 + grain * 0.16) * (0.86 + icy * 0.16)
       ]
       const i = (y * w + x) * 4
       d[i] = col[0]
@@ -808,7 +813,8 @@ function makeRingTexture () {
     }
   }
   ctx.putImageData(img, 0, 0)
-  return toTexture(canvas, { repeat: false, mips: false })
+  // 环的细节全在半径方向上（一条 2048 点的细剖面），没有 mipmap 时远处必然摩尔纹
+  return toTexture(canvas, { repeat: false, mips: true })
 }
 
 // ───────────────────────────── 星云背景 ─────────────────────────────

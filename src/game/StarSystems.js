@@ -118,7 +118,9 @@ const PLANET_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
     float selfShade = 1.0 - 0.45 * smoothstep(0.28, 0.95, height) * diff;
 
     vec3 col = base * uStarColor * (0.020 + 1.16 * pow(diff, 1.30)) * selfShade;
-    col += base * vec3(0.004, 0.006, 0.013);              // 夜面星光补光
+    // 夜面/背光面补光：远处回望行星时它是背光的，全靠这一项才看得见是个球，
+    // 否则屏幕上只剩大气外晕那圈"细彩圈"（外晕贴图本身是环形的）。
+    col += base * vec3(0.030, 0.042, 0.068) * (0.55 + 0.45 * selfShade);
 
     // 明暗交界带：大气把光侧向散射过来，形成一条暖带（半球感的关键）
     float term = smoothstep(0.50, 0.06, diff) * smoothstep(0.005, 0.22, diff);
@@ -457,7 +459,17 @@ export class StarSystems {
           b.halo.position.copy(b.mesh.position)
           tmp3.copy(shipPos).sub(mw).normalize()
           const facing = Math.max(0, tmp3.dot(tmp))
-          b.halo.material.opacity = b.halo.userData.strength * (0.45 + 0.75 * facing)
+          // 外晕贴图是"环"（内径 0.769R）：球只剩几个像素时，这圈环就变成
+          // 屏幕上一根细彩色圆圈。按视半径把远处的外晕和环一起收掉。
+          const camDist = mw.distanceTo(shipPos)
+          const pxR = (p.radius / Math.max(camDist, 1)) * 686
+          // 外晕贴图是"环"形状：行星只剩二三十像素时，这圈环比球本身还显眼，
+          // 屏幕上就是一根细彩色圆圈（看着像线框）。小到这一步就整体收掉。
+          const visT = clamp((pxR - 30.0) / 25.0, 0, 1)
+          // 背光时外晕必须几乎消失：环状贴图在背光行星上会变成一圈孤零零的亮环
+          b.halo.material.opacity = b.halo.userData.strength * (0.15 + 0.85 * facing) * visT
+          b.halo.visible = visT > 0.01
+          if (b.ring) b.ring.visible = pxR > 14.0
         }
 
         for (const m of b.moons) {

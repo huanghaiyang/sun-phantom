@@ -28,6 +28,109 @@ function glowTexture () {
   return _glow
 }
 
+// 近距离恒星的"日面"：一张永远正对相机的方片，片元里画真光球——
+// 临边昏暗（μ = sqrt(1-r²)）+ 两层滚动的米粒组织 + 边缘色球。
+// 远处只靠上面那张光斑，贴近时不能还是一个点。
+// 日冕辉光：一张很宽、很淡的径向渐变，叠在日面外面，
+// 让"这是一颗恒星"靠的是烧穿屏幕的那圈光，而不是一个白色圆片。
+let _corona = null
+function coronaTexture () {
+  if (_corona) return _corona
+  const S = 256
+  const cv = document.createElement('canvas')
+  cv.width = cv.height = S
+  const ctx = cv.getContext('2d')
+  const g = ctx.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2)
+  g.addColorStop(0.00, 'rgba(255,255,255,1)')
+  g.addColorStop(0.08, 'rgba(255,250,240,0.86)')
+  g.addColorStop(0.16, 'rgba(255,232,198,0.52)')
+  g.addColorStop(0.30, 'rgba(255,204,158,0.22)')
+  g.addColorStop(0.52, 'rgba(255,176,128,0.075)')
+  g.addColorStop(0.78, 'rgba(255,152,112,0.020)')
+  g.addColorStop(1.00, 'rgba(255,140,100,0)')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, S, S)
+  _corona = new THREE.CanvasTexture(cv)
+  _corona.colorSpace = THREE.SRGBColorSpace
+  return _corona
+}
+
+const DISC_VERT = /* glsl */`#include <common>
+#include <logdepthbuf_pars_vertex>
+  uniform float uRadius;
+  varying vec2 vUv;
+  void main () {
+    vUv = uv;
+    // 视空间铺片：offset 只做平移，不参与旋转，所以永远正对相机
+    vec4 mv = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+    mv.xy += position.xy * uRadius * 2.0;
+    gl_Position = projectionMatrix * mv;
+    #include <logdepthbuf_vertex>
+  }
+`
+
+const DISC_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
+  precision highp float;
+
+  uniform vec3 uColor;
+  uniform float uTime;
+  uniform float uOpacity;
+  varying vec2 vUv;
+
+  float hash21 (vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+  float vnoise (vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+      f.y
+    );
+  }
+
+  void main () {
+    #include <logdepthbuf_fragment>
+
+    vec2 q = vUv * 2.0 - 1.0;
+    float r2 = dot(q, q);
+    if (r2 > 1.0) discard;
+    float r = sqrt(r2);
+
+    // μ = cos(视线与法线夹角)，临边昏暗按 μ^0.55 压暗
+    float mu = sqrt(max(0.0, 1.0 - r2));
+    float limb = pow(mu, 0.55);
+
+    // 米粒组织：两层不同速度的滚动噪声，越靠边缘越被压扁（透视）
+    vec2 sp = q / max(mu, 0.22);
+    float n1 = vnoise(sp * 6.0 + vec2(uTime * 0.05, -uTime * 0.03));
+    float n2 = vnoise(sp * 13.0 - vec2(uTime * 0.07, uTime * 0.045));
+    float n3 = vnoise(sp * 2.3 + vec2(uTime * 0.012, uTime * 0.008));
+    float gran = 0.70 + 0.30 * n1 + 0.14 * n2;
+    gran *= 0.86 + 0.30 * n3;
+
+    // 亮度必须压在 1 以下：ShaderMaterial 不走 tone mapping，超过 1 就是纯白饼，
+// 临边昏暗和米粒组织全被裁掉。
+    // 色温分层：日面中心近乎纯白（黑体峰值落在可见光里），越靠边缘 μ 越小、
+    // 色温越低，看起来就是一圈橙红色的临边。
+    vec3 core = mix(vec3(1.0, 0.985, 0.955), uColor, 0.16);
+    vec3 limbCol = mix(vec3(1.0, 0.42, 0.13), uColor, 0.55);
+    vec3 col = mix(limbCol, core, pow(limb, 1.15));
+    // 米粒组织只做轻微明暗起伏，幅度大了就变成月球环形山
+    col *= 0.86 + 0.26 * (gran - 0.8);
+    // 边缘 14%：临边之外是色球，亮度骤降、色温更低，轮廓才不会一刀切
+    float edge = smoothstep(0.86, 1.0, r);
+    col = mix(col, uColor * 0.42 + vec3(0.20, 0.045, 0.0), edge * 0.92);
+
+    float a = (1.0 - smoothstep(0.955, 1.0, r)) * uOpacity;
+    if (a < 0.004) discard;
+    gl_FragColor = vec4(col, a);
+    #include <colorspace_fragment>
+  }
+`
+
 /**
  * 22 颗可跃迁抵达的恒星，全部使用 NASA HEASARC / Hipparcos 主表的真实数据：
  * [中文名, HIP 编号, 赤经°, 赤纬°, 距离 ly, V 星等, B−V 色指数]
@@ -67,6 +170,42 @@ export class Galaxy {
     this.buildDisk()
     this.buildStars()
     this.buildStateLight()
+
+    // 近距离恒星的实心日面：只有一颗（最近的那颗），到 4 万单位内才露面
+    this.discMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(0xfff1d8) },
+        uRadius: { value: 3000 },
+        uTime: { value: 0 },
+        uOpacity: { value: 0 }
+      },
+      vertexShader: DISC_VERT,
+      fragmentShader: DISC_FRAG,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      side: THREE.DoubleSide,
+      toneMapped: false
+    })
+    this.disc = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.discMat)
+    this.disc.visible = false
+    this.disc.renderOrder = 2
+    this.disc.frustumCulled = false
+    this.group.add(this.disc)
+
+    this.coronaMat = new THREE.SpriteMaterial({
+      map: coronaTexture(),
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+      opacity: 0
+    })
+    this.coronaGlow = new THREE.Sprite(this.coronaMat)
+    this.coronaGlow.visible = false
+    this.coronaGlow.renderOrder = 1
+    this.coronaGlow.frustumCulled = false
+    this.group.add(this.coronaGlow)
 
     // 真实恒星层（异步加载，失败时保留程序化银河）
     this.realStars = new RealStars(this.group)
@@ -314,14 +453,48 @@ export class Galaxy {
       this.light.intensity = 0
     }
 
+    // 最近那颗星：进入 4 万单位就长出实心日面，光斑继续当外围辉光
+    let nearGlow = 0
+    if (star && dist < 42000) {
+      const t = clamp((42000 - dist) / 9000, 0, 1)
+      // 日面按恒星自身的视觉半径铺一张固定大小的片，透视自己会把它放大：
+      // 越靠近越大，而不是跟着距离缩放（那样越飞越远越小，反了）
+      this.disc.visible = true
+      this.disc.position.copy(star.pos)
+      this.discMat.uniforms.uRadius.value = (star.radius || 22) * 15
+      this.discMat.uniforms.uTime.value = elapsed
+      this.discMat.uniforms.uColor.value.setHex(star.color)
+      this.discMat.uniforms.uOpacity.value = t
+      // 日冕：直径取日面的 14 倍，淡到只在大面积上叠出一层光
+      const cr = this.discMat.uniforms.uRadius.value * 14
+      this.coronaGlow.visible = true
+      this.coronaGlow.position.copy(star.pos)
+      this.coronaGlow.scale.set(cr, cr, 1)
+      this.coronaMat.color.setHex(star.color)
+      this.coronaMat.opacity = 0.92 * t
+      // 光斑要罩住整个日面：贴上去的时候日面本来就该烧得看不清边缘
+      nearGlow = this.discMat.uniforms.uRadius.value * 6.0 * t
+    } else {
+      this.disc.visible = false
+      this.discMat.uniforms.uOpacity.value = 0
+      this.coronaGlow.visible = false
+      this.coronaMat.opacity = 0
+    }
+
     for (let i = 0; i < this.stars.length; i++) {
       const s = this.stars[i]
       const pulse = 0.94 + 0.06 * Math.sin(elapsed * 1.7 + i * 1.9)
       // 光斑按距离收缩：远处是一颗星，贴脸时不会糊成一片白
       const d = s.pos.distanceTo(shipPos)
       const cap = Math.max(120, d * 0.14)
-      s.sprite.scale.setScalar(Math.min(s.scale * pulse, cap))
+      let sc = Math.min(s.scale * pulse, cap)
+      if (nearGlow > 0 && s === star) sc = Math.max(sc, nearGlow)
+      s.sprite.scale.setScalar(sc)
       s.sprite.material.opacity = 0.88 + 0.08 * Math.sin(elapsed * 2.3 + i)
+    }
+    // 星表里那 1 万颗没有 sprite（它们只活在点云里），所以这里必须判空
+    if (star && star.sprite && dist < 42000) {
+      star.sprite.material.opacity *= 1 - 0.2 * clamp((42000 - dist) / 9000, 0, 1)
     }
     this._nearest = { star, dist }
   }

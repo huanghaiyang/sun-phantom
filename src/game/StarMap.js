@@ -53,10 +53,10 @@ export class StarMap {
 
     // 银河盘点云：直接复用主场景的几何体，不复制顶点
     const diskMat = new THREE.PointsMaterial({
-      size: 1.7,
+      size: 1.55,
       vertexColors: true,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.58,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       sizeAttenuation: false
@@ -441,6 +441,16 @@ export class StarMap {
       }
     }
     if (this.grid) this.grid.visible = this.dist > 1.2e12
+
+    // 真实星表只有本地泡里的一万颗（最远约 500 ly）。拉到银河尺度时它会糊成
+    // 一个白球，把程序化银河的螺旋臂整个盖住 —— 所以按视距淡出：
+    // 近处（几百光年内，也是真正能跃迁到的范围）交给真实星，
+    // 远处交回银河盘，两种视角各自看得清。
+    if (this.real) {
+      const k = clamp((6.5e12 - this.dist) / 4.5e12, 0, 1)
+      this.real.visible = k > 0.02
+      this.real.material.opacity = 0.10 + 0.52 * k
+    }
     this.rangeSphere.position.copy(shipPos)
     // 线框球只在相机站在它外面时才有意义：钻进去以后是一屋子三角线
     this.rangeSphere.visible = this.dist > WARP_RANGE * 1.5

@@ -420,10 +420,26 @@ const RING_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
 
     // 颗粒密度：细碎环缝 + 沿着方位角的稀薄条带（真实环里的"辐条"），
     // 让整片环不再是几张纯色同心圆，而是由无数颗粒叠出来的。
-    float g1 = vnoise(vec2(vUv.x * 420.0, ang * 18.0));
-    float g2 = vnoise(vec2(vUv.x * 700.0, ang * 30.0));
-    float spoke = 0.88 + 0.12 * vnoise(vec2(ang * 36.0, vUv.x * 3.0));
-    a *= (0.74 + g1 * 0.38) * (0.88 + g2 * 0.18) * spoke;
+    // 难点是远处一个像素要盖住上千个噪声周期 —— 直接采样就是摩尔纹，
+    // 所以把"一个像素在 uv.x 上跨了多少"算出来，按 LOD 把噪声淡回中值。
+    // 两个频率不要乘在一起用（会出人字纹/编织纹），这里只做加权叠加。
+    float ringSpan = max(uPlanetR * 1.9, 1.0);
+    float uvPx = (length(cameraPosition - vWP) * 0.0013) / ringSpan;
+    // 颗粒必须在"环平面上的长度"里取噪声，否则方位角那一维会被半径拉长，
+    // 远看就是一片人字编织纹。这里换成 (弧长, 径向) 的近似极坐标。
+    float rr = mix(1.34, 2.32, vUv.x);
+    float arc = ang * 6.2831853 * rr;
+    vec2 p = vec2(arc, vUv.x * 1.9) * 26.0;
+    float pxP = uvPx * 50.0;
+    float lodA = 1.0 - smoothstep(0.22, 0.70, pxP);
+    float lodB = 1.0 - smoothstep(0.22, 0.70, pxP * 2.7);
+    float lodS = 1.0 - smoothstep(0.25, 0.80, pxP * 1.1);
+    float n1 = vnoise(p);
+    float n2 = vnoise(p * 2.7 + 13.7);
+    float n3 = vnoise(vec2(arc * 1.4, vUv.x * 3.0) * 2.2);
+    float g = mix(0.5, n1, lodA) * 0.58 + mix(0.5, n2, lodB) * 0.42;
+    float spoke = mix(0.95, 0.90 + 0.09 * n3, lodS);
+    a *= (0.80 + g * 0.34) * spoke;
 
     // 行星在环上的投影：沿朝太阳方向做一次球体相交，命中就压暗
     float sh = 1.0;
@@ -440,7 +456,7 @@ const RING_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
 
     float lit = (0.42 + 0.72 * abs(dot(N, L))) * sh * dens;
     float fwd = pow(max(dot(-V, L), 0.0), 5.0);
-    vec3 col = t.rgb * (lit + fwd * 0.6 * sh) * (0.94 + g2 * 0.12);
+    vec3 col = t.rgb * (lit + fwd * 0.6 * sh) * (0.94 + g * 0.16);
     // 环的内外边缘各带一点冷/暖偏移：冰环偏蓝，尘埃环偏金
     col *= mix(vec3(0.96, 1.0, 1.06), vec3(1.06, 0.99, 0.90), smoothstep(0.10, 0.85, vUv.x));
     col *= 0.86;
