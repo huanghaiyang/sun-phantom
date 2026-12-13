@@ -76,11 +76,32 @@ export class Galaxy {
       this.real = json
       // 真实星点亮之后，把程序化银河盘压暗一点，让真实星成为主体
       this.disk.material.uniforms.uOpacity.value = 0.62
+      this.mergeRealStars()
       this.rebuildMapPoints()
     })
 
+    // 星表加载完成后的星池：22 颗具名恒星 + 全部 Hipparcos 星
+    this.all = null
+    this.onStarsReady = null
+
     this.visited = new Set()
     this.rebuildMapPoints()
+  }
+
+  /**
+   * 把 10000 颗 Hipparcos 星并进可选中星池（去重：具名恒星已在其中）。
+   * 星图、准星锁定、星表星系生成都从这里取，玩家能抵达的不再只是 22 颗。
+   */
+  mergeRealStars () {
+    if (!this.realStars || !this.realStars.list) return
+    const seen = new Set(this.stars.map(s => s.hip))
+    const extra = this.realStars.list.filter(s => !seen.has(s.hip))
+    this.all = this.stars.concat(extra)
+    if (this.onStarsReady) this.onStarsReady(this.all)
+  }
+
+  allStars () {
+    return this.all || this.stars
   }
 
   // 星图快照用的低密度采样（真星约占一半，程序化银河占一半）
@@ -239,6 +260,7 @@ export class Galaxy {
       this.group.add(core)
 
       return {
+        kind: 'star',
         id: 'hip' + hip, hip, name, color: color.getHex(), pos, scale,
         sprite, core, radius: 26, ly, mag, bv,
         ra, dec, spectral: null, idx
@@ -254,13 +276,15 @@ export class Galaxy {
   }
 
   nearest (pos) {
+    const list = this.allStars()
     let best = null
     let bd = Infinity
-    for (const s of this.stars) {
-      const d = s.pos.distanceTo(pos)
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i]
+      const d = s.pos.distanceToSquared(pos)
       if (d < bd) { bd = d; best = s }
     }
-    return { star: best, dist: bd }
+    return { star: best, dist: Math.sqrt(bd) }
   }
 
   // 视野锥内最居中的恒星，作为跃迁锁定目标

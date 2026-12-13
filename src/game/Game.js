@@ -141,10 +141,17 @@ export class Game {
     this.galaxy = new Galaxy(this.scene)
     this.asteroids = new AsteroidField(this.scene, this.galaxy.stars)
     this.starSystems = new StarSystems(this.scene, this.galaxy.stars)
+    // 星表整表接入：10000 颗 Hipparcos 星都能在星图里选中、跃迁、按需生成行星系
+    this.galaxy.onStarsReady = (list) => {
+      this.starSystems.setPool(list)
+      if (this.starMap) this.starMap.invalidateStars()
+    }
+    if (this.galaxy.all) this.starSystems.setPool(this.galaxy.all)
     this.mining = { progress: 0, id: null, holding: false }
     this.state.ore = this.state.ore || 0
 
     this.sun = new Sun(this.scene)
+    this.sun.setCamera(this.camera)
     this.solarSystem = new SolarSystem(this.scene)
     // 银河系中心 · 人马座 A*：放在银道面里、银河盘半径 37% 处
     this.blackHole = new BlackHole(this.scene, {
@@ -294,6 +301,11 @@ export class Game {
       if (e.code === 'KeyT' && !e.repeat) this.toggleAimLock()
       // G：开发者模式（无限推进 / 无限燃料 / 免伤），调试与观光用
       if (e.code === 'KeyG' && !e.repeat) this.toggleDevMode()
+      // O：轨道线开关（默认关，关掉以后天空里不会再横着一根线）
+      if (e.code === 'KeyO' && !e.repeat) {
+        const on = this.solarSystem.toggleOrbits()
+        this.alert(on ? '轨道线：开' : '轨道线：关', 'info')
+      }
       // Q/E：按下瞬间排一次定角横滚（约 13°，与姿态辅助/陀螺故障状态无关），
       // 按住才是慢速连续横滚。定角部分由 rollBurst 在几十毫秒内平滑转完。
       if (e.code === 'KeyQ' && !e.repeat) this.rollBurst = clamp(this.rollBurst - 0.23, -0.7, 0.7)
@@ -892,7 +904,7 @@ export class Game {
     this.state.visited = this.galaxy.visited.size
     this.audio.confirm()
     const tag = fromJump ? '跃迁抵达' : '抵达'
-    this.alert(`${tag} ${near.star.name} — 已探访 ${this.galaxy.visited.size}/${this.galaxy.stars.length} 颗恒星`, 'info')
+    this.alert(`${tag} ${near.star.name} — 已探访 ${this.galaxy.visited.size}/${this.galaxy.allStars().length} 颗恒星`, 'info')
     if (this.mission && this.mission.onStarVisit) this.mission.onStarVisit(near.star)
     return true
   }
@@ -924,11 +936,15 @@ export class Game {
     }
     if (best) return best
     bestDot = WARP_CONE
-    for (const st of this.galaxy.stars) {
-      const to = st.pos.clone().sub(s.position)
+    // 全星池（含星表 1 万颗）：不 new 向量，避免每帧上万次分配
+    const to = this._aimV || (this._aimV = new THREE.Vector3())
+    const stars = this.galaxy.allStars()
+    for (let i = 0; i < stars.length; i++) {
+      const st = stars[i]
+      to.subVectors(st.pos, s.position)
       const d = to.length()
       if (d < WARP_ARRIVE * 1.2) continue
-      const dot = to.normalize().dot(fwd)
+      const dot = to.divideScalar(d).dot(fwd)
       if (dot > bestDot) { bestDot = dot; best = st }
     }
     return best
@@ -988,11 +1004,14 @@ export class Game {
     const fwd = s.forward()
     let best = null
     let bestDot = WARP_CONE
-    for (const st of this.galaxy.stars) {
-      const to = st.pos.clone().sub(s.position)
+    const to = this._warpV || (this._warpV = new THREE.Vector3())
+    const stars = this.galaxy.allStars()
+    for (let i = 0; i < stars.length; i++) {
+      const st = stars[i]
+      to.subVectors(st.pos, s.position)
       const d = to.length()
       if (d < WARP_ARRIVE * 1.2) continue
-      const dot = to.normalize().dot(fwd)
+      const dot = to.divideScalar(d).dot(fwd)
       if (dot > bestDot) { bestDot = dot; best = st }
     }
     return best
@@ -1083,8 +1102,16 @@ export class Game {
     if (target) {
       const to = target.pos.clone().sub(s.position)
       const dist = to.length()
-      if (dist > WARP_ARRIVE * 1.5) {
-        const travel = Math.min(dist - WARP_ARRIVE, WARP_RANGE * 3.2)
+      // 恒星落到它自己的行星系里（星表星系是船尺度，1.35 AU 会停在四百万倍远外）
+      const arriveAt = target.kind === 'star'
+        ? this.starSystems.arrivalRadius(target)
+        : WARP_ARRIVE
+      if (dist > arriveAt * 1.5) {
+        // 星图里点选的恒星 = 一次性长途跃迁（哪怕几百光年也只走一跳），
+        // 否则 0.46 ly 的单跳上限会让星图上 99% 的星永远到不了
+        const travel = pending && pending.fromMap
+          ? Math.max(0, dist - arriveAt * 0.9)
+          : Math.min(dist - arriveAt, WARP_RANGE * 3.2)
         delta.copy(to.normalize()).multiplyScalar(travel)
       } else {
         delta.copy(fwd).multiplyScalar(WARP_RANGE)
@@ -1094,6 +1121,11 @@ export class Game {
     }
 
     s.position.add(delta)
+    // 落到恒星系里就把机头转向这颗恒星：跃迁完正对着一颗星，而不是背对着它
+    if (target && target.kind === 'star') {
+      const look = target.pos.clone().sub(s.position)
+      if (look.lengthSq() > 1) s.root.quaternion.copy(this.aimQuaternion(look.normalize()))
+    }
     // 不让跃迁把船扔出银河盘（远景星场会消失）
     const maxR = GALAXY_RADIUS * 1.08
     if (s.position.length() > maxR) s.position.setLength(maxR)
@@ -1972,14 +2004,18 @@ export class Game {
         kind: t.kind,
         ly: t.ly || 0,
         hip: t.hip || 0,
-        distLy: d / LY,
+        // 星表里的距离是压缩后的世界坐标，读数必须用目录值，否则 238 ly 会显示成 0.42 ly
+        distLy: t.kind === 'star' && t.ly ? t.ly : d / LY,
         distAU: d / AU,
         fuel: this.warpCostFor(t, d),
         color: '#' + new THREE.Color(t.color || 0x9fd8ff).getHexString(),
         planets: t.kind === 'star'
-          ? ((this.starSystems.specs.get(t.id) || {}).planets || []).length
+          ? (this.starSystems.specFor(t) || { planets: [] }).planets.length
           : (t.kind === 'planet' ? 1 : 0),
-        visited: t.kind === 'star' ? this.galaxy.visited.has(t.id) : false
+        visited: t.kind === 'star' ? this.galaxy.visited.has(t.id) : false,
+        named: !!t.named,
+        mag: t.mag ?? null,
+        bv: t.bv ?? null
       }
     }
     const zoomLabel = sm.dist > 4e12
@@ -2018,7 +2054,7 @@ export class Game {
     st.ore = this.state.ore || 0
     st.jumps = this.state.jumps || 0
     st.visited = this.galaxy.visited.size
-    st.totalStars = this.galaxy.stars.length
+    st.totalStars = this.galaxy.allStars().length
     st.mapMode = this.mapMode
     st.mouseMode = this.mouseMode
     st.lockFailed = this.lockFailed

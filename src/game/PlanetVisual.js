@@ -93,9 +93,13 @@ const PLANET_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
     }
 
     // GPU 端表面细节：贴图糊了以后靠它撑住近距离锐度
+    // ⚠ 噪声必须用「单位方向 × 频率」采样：直接拿物体坐标（1e6 量级）喂 snoise，
+    // float32 只剩十几位精度，采样结果会碎成方块 —— 这就是之前满屏大块黑斑的来源。
     float camDist = length(cameraPosition - vWP) / max(length(vObj), 1.0);
     float dFade = 1.0 - smoothstep(9.0, 34.0, camDist);
-    float det = fbm3(vObj * uDetailScale);
+    vec3 ndir = normalize(vObj);
+    vec3 dp = ndir * (uDetailScale.x * 140.0);
+    float det = fbm3(dp);
     float grain = det * 0.5 + 0.5;
     // 只有陆地/固体表面增强，避免海洋变成塑料噪点
     float solid = uHasSpec > 0.5 ? (1.0 - texture2D(uSpecMap, vUv).r * 0.82) : 1.0;
@@ -105,13 +109,13 @@ const PLANET_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
     // （直接扰动 N 会在球面三角形拼缝处放大成一条竖直折痕）
     float relief = 0.0;
     {
-      vec3 p = vObj * uDetailScale;
+      vec3 p = dp;
       const float e = 0.09;
       float d0 = fbm3(p);
       float dx = fbm3(p + vec3(e, 0.0, 0.0)) - d0;
       float dy = fbm3(p + vec3(0.0, e, 0.0)) - d0;
       float dz = fbm3(p + vec3(0.0, 0.0, e)) - d0;
-      vec3 gW = vec3(dx, dy, dz) / e * uDetailScale;
+      vec3 gW = vec3(dx, dy, dz) / e;
       float slope = dot(gW - N * dot(gW, N), L);
       relief = slope * uDetailBump * solid * dFade * 14.0;
       relief = relief / (1.0 + abs(relief)) * 0.9;   // 软饱和，避免硬边斑块
@@ -125,8 +129,9 @@ const PLANET_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
 
     vec3 col = base * (0.030 + 1.12 * pow(diff, 1.20));
     col *= 1.0 + relief * 0.55;
-    // 星光/散射补光，让夜面不是纯黑
-    col += base * vec3(0.012, 0.018, 0.034);
+    // 星光/散射补光，让夜面不是纯黑（海王星那种深蓝球体在背光侧
+    // 只剩一个黑饼，条带全丢，玩家会以为渲染坏了）
+    col += base * vec3(0.055, 0.070, 0.105);
     // 明暗交界带：大气把光侧向散射过来，形成一条暖带（半球感的关键）
     float term = smoothstep(0.60, 0.10, diff) * smoothstep(0.02, 0.32, diff);
     col += base * uAtmoColor * term * 0.50 * (0.35 + 0.65 * mu);
@@ -216,8 +221,11 @@ const CLOUD_FRAG = /* glsl */`#include <logdepthbuf_pars_fragment>
 
     float a = texture2D(uMap, vUv).a;
     // 近看时用噪声补出絮状边缘，避免 1024 贴图放大后糊成一团
-    float n = fbm3(vObj * uDetailScale);
-    float n2 = fbm3(vObj * uDetailScale * 3.3 + 17.0);
+    // 同样必须用单位方向采样，否则 1e6 物体坐标会把云撕成方块
+    vec3 ndir = normalize(vObj);
+    vec3 cp = ndir * (uDetailScale.x * 180.0);
+    float n = fbm3(cp);
+    float n2 = fbm3(cp * 3.3 + 17.0);
     // 真实尺度下云层半径 1.36e6，同样的阈值会让整颗星球糊成一张白毯，
     // 阈值抬高一点让云带之间露出地表（低轨能看见大陆，而不是一面墙）
     a = smoothstep(0.30, 0.92, a * 1.0 + n * 0.26 + n2 * 0.12);

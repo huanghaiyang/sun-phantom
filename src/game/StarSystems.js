@@ -202,6 +202,7 @@ export class StarSystems {
   constructor (scene, stars) {
     this.scene = scene
     this.stars = stars
+    this.pool = stars          // 可抵达的全部恒星（含 Hipparcos 星表，加载后由 Game 注入）
     this.specs = new Map()
     this.built = new Map()      // starId -> { group, planets, star }
     this.order = []
@@ -210,6 +211,36 @@ export class StarSystems {
     this._lastShip = new THREE.Vector3()
 
     for (const s of stars) this.specs.set(s.id, this.generate(s))
+  }
+
+  /** 星表加载完成后把整张星表接进来（10000 颗都能跃迁、都能生成行星系） */
+  setPool (list) {
+    if (list && list.length) this.pool = list
+  }
+
+  /** 该恒星的行星系规格，未生成过就按 HIP 编号现生成一份（确定性，谁都一样） */
+  specFor (star) {
+    if (!star) return null
+    let spec = this.specs.get(star.id)
+    if (!spec) {
+      spec = this.generate(star)
+      this.specs.set(star.id, spec)
+    }
+    return spec
+  }
+
+  /**
+   * 跃迁到这颗恒星时该停在多远。
+   * 星表星系是按"船尺度"做的（行星轨道 900~9200 单位），而 1.35 AU 是 4.3e10 单位 ——
+   * 按老参数落点，玩家会停在离整个星系四百万倍远的地方，眼前除了黑就是黑。
+   * 这里按该星系最外圈行星轨道给出落点，落在行星系里面。
+   */
+  arrivalRadius (star) {
+    const spec = this.specFor(star)
+    if (!spec || !spec.planets.length) return 4200
+    let outer = 900
+    for (const p of spec.planets) outer = Math.max(outer, p.orbit * (1 + p.ecc))
+    return clamp(outer * 2.4, 2600, 11000)
   }
 
   // ── 用真实星表字段做种子的确定性生成 ──────────────────────────────────
@@ -306,7 +337,7 @@ export class StarSystems {
   // ── 构建（懒加载）─────────────────────────────────────────────────────
   ensure (star, shipPos) {
     if (this.built.has(star.id)) return this.built.get(star.id)
-    const spec = this.specs.get(star.id)
+    const spec = this.specFor(star)
     if (!spec) return null
 
     const group = new THREE.Group()
@@ -446,13 +477,15 @@ export class StarSystems {
   }
 
   nearestStar (pos) {
+    const list = this.pool || this.stars
     let best = null
     let bd = Infinity
-    for (const s of this.stars) {
-      const d = s.pos.distanceTo(pos)
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i]
+      const d = s.pos.distanceToSquared(pos)
       if (d < bd) { bd = d; best = s }
     }
-    return best ? { star: best, dist: bd } : null
+    return best ? { star: best, dist: Math.sqrt(bd) } : null
   }
 
   // HUD 用：当前所在星系的行星清单
@@ -460,7 +493,7 @@ export class StarSystems {
     const near = this.nearestStar(shipPos)
     if (!near || near.dist > 14000) return null
     const entry = this.built.get(near.star.id)
-    const spec = this.specs.get(near.star.id)
+    const spec = this.specFor(near.star)
     if (!spec) return null
     return {
       star: near.star.name,

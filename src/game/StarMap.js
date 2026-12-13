@@ -3,6 +3,8 @@ import {
   GALAXY_RADIUS, WARP_RANGE, LY, AU, clamp, TAU
 } from './constants.js'
 
+const SUN_POS = new THREE.Vector3(0, 0, 0)
+
 /**
  * 三维星图（No Man's Sky 式）。
  *
@@ -38,6 +40,9 @@ export class StarMap {
     this._tmp = new THREE.Vector3()
     this._tmp2 = new THREE.Vector3()
     this._proj = new THREE.Vector3()
+    this._fwd = new THREE.Vector3()
+    this._starTargets = null
+    this._starCount = -1
 
     this.build()
   }
@@ -62,21 +67,9 @@ export class StarMap {
       this.scene.add(this.disk)
     }
 
-    // 真实星表（Hipparcos）点云
-    if (g.realStars && g.realStars.points) {
-      const realMat = new THREE.PointsMaterial({
-        size: 1.35,
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.55,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-        sizeAttenuation: false
-      })
-      this.real = new THREE.Points(g.realStars.points.geometry, realMat)
-      this.real.frustumCulled = false
-      this.scene.add(this.real)
-    }
+    // 真实星表（Hipparcos）点云：星表是异步加载的，
+    // 构造星图时大概率还没到货 —— 这里留成懒挂载，到了就补上
+    this.ensureRealCloud()
 
     // 银道面网格：三圈同心圆 + 12 条辐条，给尺度一个参照
     const grid = new THREE.Group()
@@ -247,15 +240,39 @@ export class StarMap {
   }
 
   // ── 目标表 ────────────────────────────────────────────────────────────
-  targets () {
-    const out = []
-    for (const s of this.galaxy.stars) {
-      out.push({
+  /**
+   * 星池：22 颗具名恒星 + 星表里全部 Hipparcos 星（加载后约 1 万颗）。
+   * 这是一张静态表，只在星表加载完成时重建一次 —— 1 万条目标不能每帧 new。
+   */
+  starTargets () {
+    const src = this.galaxy.allStars ? this.galaxy.allStars() : this.galaxy.stars
+    if (this._starTargets && this._starCount === src.length) return this._starTargets
+    const out = new Array(src.length + 1)
+    for (let i = 0; i < src.length; i++) {
+      const s = src[i]
+      out[i] = {
         kind: 'star', id: s.id, name: s.name, pos: s.pos, color: s.color,
-        ly: s.ly, hip: s.hip, radius: s.radius
-      })
+        ly: s.ly, hip: s.hip, radius: s.radius, mag: s.mag, bv: s.bv,
+        named: !s.real
+      }
     }
-    out.push({ kind: 'sun', id: 'sun', name: '太阳（幻象）', pos: new THREE.Vector3(0, 0, 0), color: 0xffb066, ly: 0 })
+    out[src.length] = {
+      kind: 'sun', id: 'sun', name: '太阳（幻象）',
+      pos: SUN_POS, color: 0xffb066, ly: 0, hip: 0
+    }
+    this._starTargets = out
+    this._starCount = src.length
+    return out
+  }
+
+  /** 星表异步加载完成 → 丢掉缓存的星池 */
+  invalidateStars () {
+    this._starTargets = null
+    this._starCount = -1
+  }
+
+  targets () {
+    const out = this.starTargets().slice()
     if (this.solarSystem) {
       for (const b of this.solarSystem.bodies) {
         out.push({
@@ -274,24 +291,68 @@ export class StarMap {
     return out
   }
 
+  /**
+   * 星表星点云懒挂载：星表异步到货后，星图里也要能看到这 1 万颗星，
+   * 否则玩家只能在星图上看到程序化的银河盘，"全部星球"就无从选中。
+   */
+  ensureRealCloud () {
+    if (this.real) return
+    const rs = this.galaxy.realStars
+    if (!rs || !rs.points) return
+    const mat = new THREE.PointsMaterial({
+      size: 1.5,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      sizeAttenuation: false
+    })
+    this.real = new THREE.Points(rs.points.geometry, mat)
+    this.real.frustumCulled = false
+    this.real.renderOrder = 2
+    this.scene.add(this.real)
+  }
+
   // 鼠标位置（NDC）命中测试：屏幕上 30px 内最近的目标
   pickAt (ndcX, ndcY) {
     const cam = this.camera
     const w = this.renderer.domElement.clientWidth || 1
     const h = this.renderer.domElement.clientHeight || 1
+    const px = (ndcX * 0.5 + 0.5) * w
+    const py = (-ndcY * 0.5 + 0.5) * h
+    const camPos = cam.position
+    // 相机朝向：先把背面的星整批剔掉，1 万颗逐点投影也不至于卡
+    const fwd = this._fwd.subVectors(this.focus, camPos).normalize()
     let best = null
     let bestD = 32 * 32
-    const targets = this.targets()
-    for (const t of targets) {
-      // 远在相机背后的点直接跳过
+
+    const test = (t) => {
+      const dx0 = t.pos.x - camPos.x
+      const dy0 = t.pos.y - camPos.y
+      const dz0 = t.pos.z - camPos.z
+      if (dx0 * fwd.x + dy0 * fwd.y + dz0 * fwd.z <= 0) return
       this._proj.copy(t.pos).project(cam)
-      if (this._proj.z > 1 || this._proj.z < -1) continue
+      if (this._proj.z > 1 || this._proj.z < -1) return
       const sx = (this._proj.x * 0.5 + 0.5) * w
       const sy = (-this._proj.y * 0.5 + 0.5) * h
-      const dx = sx - (ndcX * 0.5 + 0.5) * w
-      const dy = sy - (-ndcY * 0.5 + 0.5) * h
+      const dx = sx - px
+      const dy = sy - py
       const d = dx * dx + dy * dy
       if (d < bestD) { bestD = d; best = t }
+    }
+
+    const stars = this.starTargets()
+    for (let i = 0; i < stars.length; i++) test(stars[i])
+    if (this.solarSystem) {
+      for (const b of this.solarSystem.bodies) {
+        test({
+          kind: 'planet', id: 'solar:' + b.data.id, name: b.data.name,
+          pos: this.planetDisp(b, this._tmp2), realPos: b.holder.position,
+          color: 0x9fd8ff, radius: b.radius, body: b,
+          ly: b.holder.position.length() / LY
+        })
+      }
     }
     return best
   }
@@ -333,6 +394,7 @@ export class StarMap {
   // ── 每帧 ──────────────────────────────────────────────────────────────
   update (dt, shipPos) {
     this._t += dt
+    this.ensureRealCloud()
     this.focus.copy(shipPos)
     this.dist += (this.distTarget - this.dist) * (1 - Math.exp(-dt * 8))
 

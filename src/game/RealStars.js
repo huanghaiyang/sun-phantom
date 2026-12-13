@@ -43,14 +43,30 @@ export class RealStars {
     const sizes = new Float32Array(n)
     const v = new THREE.Vector3()
 
+    // 可选中 / 可跃迁的完整星表：10000 颗 Hipparcos 星
+    this.list = new Array(n)
+
     for (let i = 0; i < n; i++) {
-      const [ra, dec, dist, mag, bv] = stars[i]
+      const [ra, dec, dist, mag, bv, hip] = stars[i]
       skyToWorld(ra, dec, dist, v)
       pos[i * 3] = v.x; pos[i * 3 + 1] = v.y; pos[i * 3 + 2] = v.z
       const c = colorFromBV(bv)
       col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b
       sizes[i] = clamp(2.3 - (mag + 1.5) * 0.22, 0.4, 2.3)
       if (i % 31 === 0) this.sample.push({ x: v.x, z: v.z, color: c })
+      this.list[i] = {
+        id: 'hip' + hip,
+        hip,
+        name: 'HIP ' + hip,
+        pos: v.clone(),
+        ly: dist,
+        mag,
+        bv,
+        color: c.getHex(),
+        radius: 22,
+        real: true,
+        idx: i
+      }
     }
 
     const geo = new THREE.BufferGeometry()

@@ -196,7 +196,9 @@ export class SolarSystem {
         tilt.add(ring)
       }
 
-      // 轨道线
+      // 轨道线：默认关闭。真实尺度下这些椭圆会横穿整片天空，
+// 远远看着就是屏幕上莫名其妙的一根白线（之前的"线框 bug"）。
+      // G 键随时开关，当导航参考用。
       const pts = orbitLine(p, 720)
       const lineGeo = new THREE.BufferGeometry().setFromPoints(pts)
       const line = new THREE.Line(lineGeo, new THREE.LineBasicMaterial({
@@ -205,6 +207,7 @@ export class SolarSystem {
         opacity: p.a > 6 ? 0.06 : 0.11,
         depthWrite: false
       }))
+      line.visible = false
       this.group.add(line)
 
       const body = {
@@ -217,6 +220,7 @@ export class SolarSystem {
         atmoH: atmoCfg.h,
         halo,
         ring,
+        orbitLine: line,
         radius,
         dispRadius: radius,
         groundR: radius,
@@ -337,6 +341,13 @@ export class SolarSystem {
    * 那时行星占满整个屏幕、地平线自己弯下去。
    * 只放大「最近的那一颗」，避免地金相位对齐时两颗球体互相穿插。
    */
+  /** 轨道线开关（默认关）：真实尺度下这些椭圆会横穿天空，像一根莫名其妙的线 */
+  toggleOrbits () {
+    this.orbitVisible = !this.orbitVisible
+    for (const b of this.bodies) if (b.orbitLine) b.orbitLine.visible = this.orbitVisible
+    return this.orbitVisible
+  }
+
   updateApproach (shipPos, dt) {
     let nearest = null
     let nd = Infinity

@@ -79,6 +79,16 @@ const smoothstep = (a, b, x) => {
   return t * t * (3 - 2 * t)
 }
 const mix = (a, b, t) => a + (b - a) * t
+function mulberry32 (seed) {
+  let a = seed >>> 0
+  return function () {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
 function mixRGB (out, a, b, t) {
   out[0] = mix(a[0], b[0], t)
   out[1] = mix(a[1], b[1], t)
@@ -604,21 +614,43 @@ function makeVenus () {
 // ───────────────────────────── 气态巨行星 ─────────────────────────────
 
 function makeGas ({
-  w = 1024, h = 512,
+  w = 1536, h = 768,
   palette = [[236, 226, 206], [192, 160, 122], [224, 208, 184], [154, 112, 82], [208, 172, 132]],
-  bandFreq = 9, turbulence = 0.55, spot = null, belts = 1
+  bandFreq = 9, turbulence = 0.55, spot = null, shear = 0.022, ovals = 8, seed = 1
 }) {
+  // 小白卵 / 棕卵：气态巨星带纹里那些"气泡"状涡旋，让表面不再是几条横杠
+  const rnd = mulberry32(seed * 977 + 13)
+  const bubbles = []
+  for (let i = 0; i < ovals; i++) {
+    bubbles.push({
+      u: rnd(),
+      v: 0.18 + rnd() * 0.64,
+      ru: 0.012 + rnd() * 0.022,
+      rv: 0.006 + rnd() * 0.012,
+      light: rnd() > 0.35
+    })
+  }
+
   const { canvas } = buildColor(w, h, (u, v, out) => {
+    // 纬向剪切：赤道与高纬风速不同，同一条带纹沿经度被拉成细丝
+    const shearU = (fbm(v * 7.0, 3.1, 3) - 0.5) * shear
+      + (fbm(v * 23.0, 11.7, 3) - 0.5) * shear * 0.35
+    const uu = u + shearU
+
     // 纬向湍流把带纹拧弯
-    const warp = (fbm(u * 4 + 7.3, v * 5 + 2.1, 4) - 0.5) * 0.055 * turbulence
-    const fine = (fbm(u * 9 + 13.1, v * 18 + 9.3, 4) - 0.5) * 0.02 * turbulence
+    const warp = (fbm(uu * 5 + 7.3, v * 6 + 2.1, 5) - 0.5) * 0.062 * turbulence
+    const fine = (fbm(uu * 13 + 13.1, v * 34 + 9.3, 4) - 0.5) * 0.016 * turbulence
     const lat = v + warp + fine
 
-    // 多层正弦 → 带纹
+    // 多层正弦 → 带纹（再补两层高频，近看才有层层叠叠的细节）
     let b = Math.sin(lat * Math.PI * bandFreq * 2)
     b += Math.sin(lat * Math.PI * bandFreq * 5.3 + 1.7) * 0.42
     b += Math.sin(lat * Math.PI * bandFreq * 11.7 + 4.2) * 0.18
-    b = b / 1.6
+    b += Math.sin(lat * Math.PI * bandFreq * 23.9 + 0.6) * 0.07
+    b = b / 1.66
+    // 涡旋把带纹的边界揉开：带与带之间不是硬切换，而是互相卷进去
+    const eddy = fbm(uu * 16 + lat * 9.0, v * 46, 4) - 0.5
+    b += eddy * 0.30 * turbulence
     let t = clamp01(b * 0.5 + 0.5)
     t = Math.pow(t, 0.85)
 
@@ -628,24 +660,40 @@ function makeGas ({
     const f = seg - i0
     mixRGB(out, palette[i0], palette[i0 + 1], f)
 
-    // 细密条纹
-    const streak = (fbm(u * 30 + 3.1, v * 90, 3) - 0.5) * 0.14
+    // 细密条纹（经向拉长，像真实的带状流）
+    const streak = (fbm(uu * 34 + 3.1, v * 120, 3) - 0.5) * 0.17
     out[0] *= 1 + streak
     out[1] *= 1 + streak
     out[2] *= 1 + streak
+
+    // 白卵 / 棕卵涡旋
+    for (const o of bubbles) {
+      const du = ((u - o.u + 1.5) % 1) - 0.5
+      const dv = v - o.v
+      const d = Math.hypot(du / o.ru, dv / o.rv)
+      if (d < 1.4) {
+        const k = smoothstep(1.4, 0.15, d)
+        const g = (o.light ? 26 : -22) * k
+        const swirl = 0.75 + 0.35 * Math.sin(Math.atan2(dv, du) * 2.0 + d * 9.0)
+        out[0] = Math.max(0, Math.min(255, out[0] + g * swirl))
+        out[1] = Math.max(0, Math.min(255, out[1] + g * 0.94 * swirl))
+        out[2] = Math.max(0, Math.min(255, out[2] + g * 0.86 * swirl))
+      }
+    }
 
     // 风暴斑
     if (spot) {
       const du = ((u - spot.u + 1.5) % 1) - 0.5
       const dv = v - spot.v
       const d = Math.hypot(du / spot.ru, dv / spot.rv)
-      if (d < 1.25) {
-        const k = smoothstep(1.25, 0.25, d)
+      if (d < 1.35) {
+        const k = smoothstep(1.35, 0.22, d)
         const swirl = 0.5 + 0.5 * Math.sin(Math.atan2(dv, du) * 3 + d * 12)
+        // 眼壁：中心更暗更饱和，边缘拉出弧状云带
         const c = [
-          spot.color[0] * (0.82 + 0.32 * swirl),
-          spot.color[1] * (0.82 + 0.32 * swirl),
-          spot.color[2] * (0.82 + 0.32 * swirl)
+          spot.color[0] * (0.72 + 0.46 * swirl),
+          spot.color[1] * (0.70 + 0.46 * swirl),
+          spot.color[2] * (0.68 + 0.46 * swirl)
         ]
         mixRGB(out, out, c, k)
       }
@@ -815,12 +863,13 @@ export function planetTextureSet () {
     venus: makeVenus(),
     mars: makeMars(),
     jupiter: makeGas({
+      w: 1536, h: 768, seed: 3, shear: 0.030, ovals: 10,
       palette: [[242, 234, 216], [186, 146, 104], [234, 218, 192], [138, 94, 66], [216, 176, 128], [170, 124, 88]],
       bandFreq: 9, turbulence: 1.0,
       spot: { u: 0.63, v: 0.635, ru: 0.075, rv: 0.040, color: [196, 92, 62] }
     }),
     saturn: makeGas({
-      w: 768, h: 384,
+      w: 1280, h: 640, seed: 8, shear: 0.014, ovals: 5,
       palette: [[246, 236, 208], [216, 194, 152], [252, 244, 220], [198, 170, 128], [236, 220, 186]],
       bandFreq: 7, turbulence: 0.45
     }),
