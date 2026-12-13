@@ -338,7 +338,7 @@ const warpVeil = computed(() => {
       <div class="sm-labels">
         <div v-for="l in map.labels" :key="l.name" class="sm-label"
              :style="{ left: l.x + '%', top: l.y + '%' }">
-          <span class="dot"></span>{{ l.name }}<em>{{ l.ly.toFixed(1) }} ly</em>
+          <span class="dot"></span>{{ l.name }}<em>{{ l.sub || (l.ly.toFixed(1) + ' ly') }}</em>
         </div>
       </div>
 
@@ -351,7 +351,7 @@ const warpVeil = computed(() => {
             <span v-if="mapHover.hip">HIP {{ mapHover.hip }}</span>
             <span v-if="mapHover.visited" style="color:#7dffb0">已探访</span>
           </div>
-          <div class="sm-row"><span>距离</span><span>{{ mapHover.distLy.toFixed(2) }} ly</span></div>
+          <div class="sm-row"><span>距离</span><span>{{ mapHover.kind === 'planet' ? mapHover.distAU.toFixed(3) + ' AU' : mapHover.distLy.toFixed(2) + ' ly' }}</span></div>
           <div class="sm-row" v-if="mapHover.kind === 'planet'">
             <span>行星</span><span>{{ mapHover.planets }} 目标 · 近地轨道投送</span>
           </div>

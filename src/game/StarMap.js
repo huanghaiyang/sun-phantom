@@ -175,16 +175,48 @@ export class StarMap {
 
     // 太阳系行星（拉近后才显示）
     this.planetSprites = new Map()
+    this.planetRings = []
+    const ringMat = new THREE.LineBasicMaterial({
+      color: 0x5f86b8, transparent: true, opacity: 0.0, depthWrite: false
+    })
     for (const b of (this.solarSystem ? this.solarSystem.bodies : [])) {
       const mat = new THREE.SpriteMaterial({
-        map: glow, color: 0x9fd8ff, transparent: true, depthWrite: false,
+        map: glow, color: b.data.ring ? 0xd9c9a3 : 0x9fd8ff, transparent: true, depthWrite: false,
         blending: THREE.AdditiveBlending, opacity: 0.0
       })
       const sp = new THREE.Sprite(mat)
       sp.userData.body = b
       this.scene.add(sp)
       this.planetSprites.set(b.data.id, sp)
+
+      // 轨道环：太阳系放大视图里没有环，就只剩一坨点
+      const pts = []
+      for (let i = 0; i < 96; i++) {
+        const a = (i / 96) * TAU
+        pts.push(new THREE.Vector3(Math.cos(a), 0, Math.sin(a)))
+      }
+      const geo = new THREE.BufferGeometry().setFromPoints(pts)
+      const ring = new THREE.LineLoop(geo, ringMat.clone())
+      ring.visible = false
+      this.scene.add(ring)
+      this.planetRings.push({ body: b, line: ring })
     }
+  }
+
+  /**
+   * 行星在星图里的位置。
+   * 真实比例下太阳系只有 30 AU，放进整张银河图就是一团重合的点；
+   * 所以拉近到太阳系尺度后，按 r^0.55 做径向夸张（水星 1.4%、海王星 8.5% 视距），
+   * 方向和真实一致、顺序一致，只是"看得见"了 —— 星图本来就是示意图。
+   */
+  planetDisp (b, out) {
+    const real = b.holder.position
+    if (this.dist >= 1.2e12) return out.copy(real)
+    const rAU = real.length() / AU
+    const k = Math.pow(Math.max(rAU, 0.02), 0.55)
+    const rDisp = this.dist * 0.30 * (k / 6.6)
+    if (real.lengthSq() < 1e-6) return out.set(rDisp, 0, 0)
+    return out.copy(real).normalize().multiplyScalar(rDisp)
   }
 
   // ── 开关 ──────────────────────────────────────────────────────────────
@@ -230,7 +262,8 @@ export class StarMap {
           kind: 'planet',
           id: 'solar:' + b.data.id,
           name: b.data.name,
-          pos: b.holder.position,
+          pos: this.planetDisp(b, new THREE.Vector3()),
+          realPos: b.holder.position,
           color: 0x9fd8ff,
           radius: b.radius,
           body: b,
@@ -270,20 +303,21 @@ export class StarMap {
     const h = this.renderer.domElement.clientHeight || 1
     const camPos = this.camera.position
     const cand = []
-    const push = (name, pos, ly) => {
+    const push = (name, pos, ly, sub) => {
       this._proj.copy(pos).project(this.camera)
       if (this._proj.z > 1) return
       const x = (this._proj.x * 0.5 + 0.5) * 100
       const y = (-this._proj.y * 0.5 + 0.5) * 100
       if (x < 2 || x > 98 || y < 6 || y > 94) return
-      cand.push({ name, x, y, ly, d: camPos.distanceTo(pos) })
+      cand.push({ name, x, y, ly, sub, d: camPos.distanceTo(pos) })
     }
     for (const s of this.galaxy.stars) push(s.name, s.pos, s.ly)
     // 拉近到太阳系尺度时，把行星名也标出来（否则一堆点看不出哪颗是地球）
-    if (this.dist < 3e12) {
-      for (const [, sp] of this.planetSprites) {
-        const b = sp.userData.body
-        push(b.data.name, b.holder.position, 0)
+    if (this.dist < 4e12 && this.solarSystem) {
+      for (const b of this.solarSystem.bodies) {
+        const au = b.holder.position.length() / AU
+        push(b.data.name, this.planetDisp(b, this._tmp2), 0,
+          au < 0.01 ? (au * 149.6).toFixed(0) + ' 万公里' : au.toFixed(2) + ' AU')
       }
     }
     cand.sort((a, b) => a.d - b.d)
@@ -319,7 +353,7 @@ export class StarMap {
       const s = sp.userData.star
       sp.material.opacity = this.galaxy.visited.has(s.id) ? 0.55 : 0.95
     }
-    this.sun.scale.setScalar(sScale * 1.6)
+    this.sun.scale.setScalar(sScale * (this.dist < 1.2e12 ? 3.4 : 1.6))
     this.shipMarker.position.copy(shipPos)
     this.shipSprite.scale.setScalar(sScale * 0.9)
 
@@ -327,13 +361,27 @@ export class StarMap {
     const localK = clamp((1.2e13 - this.dist) / 8e12, 0, 1)
     for (const [id, sp] of this.planetSprites) {
       const b = sp.userData.body
-      sp.position.copy(b.holder.position)
-      sp.scale.setScalar(camDist * 0.018)
-      sp.material.opacity = localK * (b.holder.position.distanceTo(shipPos) < 6 * AU ? 0.9 : 0.25)
+      this.planetDisp(b, this._tmp2)
+      sp.position.copy(this._tmp2)
+      sp.scale.setScalar(camDist * (this.dist < 1.2e12 ? 0.03 : 0.018))
+      const au = b.holder.position.length() / AU
+      const near = b.holder.position.distanceTo(shipPos) < 6 * AU
+      sp.material.opacity = localK * (near ? 0.95 : (au < 2 ? 0.55 : 0.35))
     }
-    if (this.grid) this.grid.visible = this.dist > 6e12
+    // 轨道环：只在夸张视图里出现，半径跟着 r^0.55 走
+    const ringK = clamp((1.2e12 - this.dist) / 5e11, 0, 1)
+    for (const { body, line } of this.planetRings) {
+      const r = this.planetDisp(body, this._tmp2).length()
+      line.visible = ringK > 0.01 && r > 1e-6
+      if (line.visible) {
+        line.scale.setScalar(r)
+        line.material.opacity = ringK * 0.22
+      }
+    }
+    if (this.grid) this.grid.visible = this.dist > 1.2e12
     this.rangeSphere.position.copy(shipPos)
-    this.rangeSphere.visible = this.dist < WARP_RANGE * 6
+    // 线框球只在相机站在它外面时才有意义：钻进去以后是一屋子三角线
+    this.rangeSphere.visible = this.dist > WARP_RANGE * 1.5
 
     // 选中环 + 锁定线
     const sel = this.selected || this.hover

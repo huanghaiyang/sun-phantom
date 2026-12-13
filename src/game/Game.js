@@ -1964,7 +1964,8 @@ export class Game {
     if (!sm) return null
     const pack = (t) => {
       if (!t) return null
-      const d = t.pos.distanceTo(this.ship.position)
+      // 行星在星图里是夸张坐标（r^0.55），距离读数必须用真实坐标算
+      const d = (t.realPos || t.pos).distanceTo(this.ship.position)
       return {
         id: t.id,
         name: t.name,
