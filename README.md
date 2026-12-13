@@ -505,3 +505,36 @@ tools/
 ### 取图脚手架的坑（已修）
 `tools/shot-r16.mjs` 里摆船头时用 `makeBasis(right, up, -fwd)`：`right×up = +fwd`，与 `-fwd` 构成**反射矩阵**，`setFromRotationMatrix` 解出来是乱姿态（实测相机朝向与行星方向点积只有 -0.005，整屏是天空）。正确写法是先定 `Z = -fwd`，再 `X = normalize(cross(worldUp, Z))`、`Y = cross(Z, X)`。
 另：`SolarSystem.update` 必须钉死 `days`（`origSS(fixed, dt)`），替换 `g.update` 无效 —— rAF 循环持有原引用，行星每秒 3e9 u，1 秒后船就被甩出行星。
+
+---
+
+## 第 17 轮：三维星图 + 准星锁定一键投送近地轨道
+
+### 三维星图（参考《无人深空》）
+- 新文件 `src/game/StarMap.js`：独立 `Scene` + `PerspectiveCamera(55, aspect, 1e6, 6e14)`，由主循环直接 `renderer.render`（不走 Bloom），打开时暂停飞行模拟。
+- 内容：银河盘点云（复用 `galaxy.disk.geometry`）、Hip 真实星点云、22 颗具名恒星（加性 Sprite，按相机距离缩放成恒定像素）、太阳幻象、飞船绿点、`WARP_RANGE` 线框球、银道面网格（0.25/0.5/0.75/1.0R + 12 辐条）、选中环、虚线锁定线、8 颗太阳系行星。
+- 交互：左键拖动 `orbit(yaw, pitch)`、滚轮 `zoom`（clamp 4e9 ~ 1.2e14）、`pickAt` 屏幕 32px 内就近拾取、`projectLabels` 浮动标签（最小间距去重叠，`dist < 3e12` 时加行星名）。星图内 `M/Esc` 关闭、`Enter/Space` 直接跃迁；键位与状态栏见 `docs/90-*`、`docs/91-a`。
+- 默认视距 `3.2e13`（大于 `GALAXY_RADIUS`）：最初设 2.6e12 时相机在盘内部，只看到均匀点海，看不出螺旋臂。
+
+### 准星锁定 → 一次跃迁到近地轨道
+- `pickAimTarget()`：先扫 8 颗行星（`dot > 0.9993`，约 2.1° 锥），再扫具名恒星；`updateAim()` 每帧刷新，`T` 锁定，`Space` 跃迁。HUD 在屏幕中心画四角方括号 + `名称 · 类型 · 距离 · T 锁定`。
+- `jumpToLowOrbit()` 落点：沿"飞船→行星"方向 + `dir.y += 0.18`，半径 `R × (1.09~1.12)`，速度按真 μ 圆轨道 `√(μ/r) × 0.985`（地球 1.10R 处 ≈ 1600 u/s），机头取"切向压低 20°"，落地就能看到星球铺满视野。
+- 机动体感靠姿态而不是速度：圆轨道速度写进 `gravVel`（惯性通道），`velocity` 留 0。飞行辅助会把侧向漂移当刹车对象，写进 `velocity` 一秒就把轨道抹平。
+
+### 真实尺度下的轨道稳定性（本轮最关键的三处修复）
+1. **贴近行星时冻结太阳系计时**：`TIME_SCALE 5e5` 下地球每秒前进 3e9 u（约 2200 个地球半径）。任何"随行星一起动"的近似都会在几帧内把船甩出行星。现在 `update()` 开头按最近天体的 `d/R` 判断（`<9R` 冻结、`>14R` 解冻，带回差），冻结期间 `days` 不推进、随动速度归零。视觉上看不出来（此时满屏都是这颗星），轨道却变成精确的。
+2. **落轨必须等本帧行星位置定稿**：跃迁在 `update()` 前半段，行星位置在末尾才更新。原实现当场落点，用的是上一帧的行星位置，落地后行星立刻飞出上百个半径。改为 `jumpToLowOrbit()` 只写 `pendingOrbit`，在 `solarSystem.update()` 之后由 `_insertLowOrbit()` 执行。
+3. **惯性速度上限跟上真实尺度**：旧的 `gravVel` 截断 55 u/s 是按"半径 300 的世界"调的，真实尺度下任何轨道都会被截断抹掉，改为 `CRUISE_MAX_SPEED + 260`。
+
+### 顺带修掉的
+- `pushState` 里 `targetSky` 对没有 `ra/dec` 的行星目标取 `.toFixed`，每帧一条 `PAGEERROR`；改为按 `typeof ra === 'number'` 分流，行星显示"近地轨道投送"。
+- 跃迁 transit 阶段原本每帧清 `velocity`，把刚落轨的圆轨道速度也清掉；改为仅在 `!w.teleported` 时清。
+
+### 实测（`docs/91-*`）
+- 准星链路：`aim 地球 0.1799 AU` → `T 锁定` → `Space` → `rel 1.097 / alt 619 km / 圆轨道 1610 u/s / jumps 1`，`PAGEERROR` 为 0。
+- 星图链路：星图缩到 `1.4e12`，点选地球 → `Space` → `rel 1.102 / alt 648 km`；`days` 冻结在落轨那一帧，`gravVel 1573`，连续采样 8 次距离不变（`docs/91-g-low-orbit.png`）。
+- 恒星链路回归：点选半人马座α → 跃迁 `jumps 1 / fuel 94`。
+
+### 取图脚手架的坑（新增）
+- 软件渲染下游戏时间推进极慢：`Space` 充能需要 1.3 s **游戏内**时间，墙钟要按 9 s 以上按住，脚本改为轮询 `state.jumps` 再松手。
+- 点击"开始"后焦点仍在按钮上，先 `mouse.click(画布)` 再发按键，否则 `Space` 会触发按钮而不是跃迁。

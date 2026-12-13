@@ -27,6 +27,7 @@ import { DustFlow } from './DustFlow.js'
 import { NebulaField } from './NebulaField.js'
 import { sectorAt } from './sector.js'
 import { StarSystems } from './StarSystems.js'
+import { StarMap } from './StarMap.js'
 import { Mission } from './Mission.js'
 import { AudioFX } from './AudioFX.js'
 import { UNITS_PER_KM } from './constants.js'
@@ -113,6 +114,7 @@ export class Game {
       this.camera.updateProjectionMatrix()
     }
     if (this.composer) this.composer.setSize(w, h)
+    if (this.starMap) this.starMap.resize(w, h)
   }
 
   setupScene () {
@@ -153,6 +155,11 @@ export class Game {
     this.atmosphere = new Atmosphere(this.scene, this.camera)
     // 行星地表层：地形补丁 / 植被 / 天空穹顶，只有贴近岩质行星时才出现
     this.terrain = new PlanetTerrain(this.scene)
+    // 三维星图（M）：独立场景，打开时由主循环直接渲染
+    this.starMap = new StarMap(this.renderer, this.galaxy, this.solarSystem)
+    this.starMap.resize(window.innerWidth, window.innerHeight)
+    // 机头准星锁定的目标（星图 / 行星近地轨道跃迁用）
+    this.aimLock = null
 
     this.activity = new SolarActivity(this.scene, this.sun, {
       onFlare: (f) => {
@@ -246,6 +253,24 @@ export class Game {
     this.lockFailed = false
 
     this.onKeyDown = (e) => {
+      // 星图打开时独占键盘：别的键一律不落到飞船控制上
+      if (this.starMap && this.starMap.open) {
+        if (e.code === 'Escape' || e.code === 'KeyM') {
+          e.preventDefault()
+          this.closeMap()
+          return
+        }
+        if (e.code === 'Space' || e.code === 'Enter' || e.code === 'KeyE') {
+          e.preventDefault()
+          if (e.repeat) return
+          const t = this.starMap.hover || this.starMap.selected
+          if (t) this.starMap.selected = t
+          this.starMapJump(this.starMap.selected)
+          return
+        }
+        e.preventDefault()
+        return
+      }
       if (e.code === 'Escape') {
         this.hooks.onPause && this.hooks.onPause()
         return
@@ -265,6 +290,8 @@ export class Game {
       if (e.code === 'KeyM' && !e.repeat) this.toggleMap()
       // H：锁航向 / 再按一次解除；星图上点恒星也能设航向
       if (e.code === 'KeyH' && !e.repeat) this.lockHeadingFromAim()
+      // T：锁定准星前方目标（行星 → 空格投送近地轨道；恒星 → 跃迁）
+      if (e.code === 'KeyT' && !e.repeat) this.toggleAimLock()
       // G：开发者模式（无限推进 / 无限燃料 / 免伤），调试与观光用
       if (e.code === 'KeyG' && !e.repeat) this.toggleDevMode()
       // Q/E：按下瞬间排一次定角横滚（约 13°，与姿态辅助/陀螺故障状态无关），
@@ -289,6 +316,23 @@ export class Game {
       const [mx, my] = delta(e)
       this.pointer.lastX = e.clientX
       this.pointer.lastY = e.clientY
+
+      // 星图打开：鼠标只服务于星图（拖动旋转 / 悬停选中），不碰飞船姿态
+      if (this.starMap && this.starMap.open) {
+        const rect = this.canvas.getBoundingClientRect()
+        const nx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1
+        const ny = -(((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 - 1)
+        this.starMap.cursor.x = nx
+        this.starMap.cursor.y = ny
+        if (this.pointer.mapDrag) {
+          this.starMap.orbit(mx, my)
+          this.pointer.mapMoved += Math.abs(mx) + Math.abs(my)
+        } else {
+          this.starMap.hover = this.starMap.pickAt(nx, ny)
+        }
+        return
+      }
+
       this.pointer.inside = true
       this.pointer.x = (e.clientX / window.innerWidth) * 2 - 1
       this.pointer.y = (e.clientY / window.innerHeight) * 2 - 1
@@ -336,6 +380,14 @@ export class Game {
 
     this.onMouseDown = (e) => {
       if (this.paused) return
+      if (this.starMap && this.starMap.open) {
+        if (e.button === 0) {
+          this.pointer.mapDrag = true
+          this.pointer.mapMoved = 0
+          this.canvas.style.cursor = 'grabbing'
+        }
+        return
+      }
       if (e.button === 0) {
         // 左键：开火（按住连发）。同时也用来请求指针锁定。
         this.pointer.down = true
@@ -348,6 +400,24 @@ export class Game {
       }
     }
     this.onMouseUp = (e) => {
+      if (this.starMap && this.starMap.open) {
+        if (!e || e.button === 0) {
+          // 没拖动就当成单击：选中光标下的目标；再点同一个 = 直接跃迁
+          if (this.pointer.mapDrag && this.pointer.mapMoved < 6) {
+            const t = this.starMap.hover
+            if (t) {
+              if (this.starMap.selected && this.starMap.selected.id === t.id) this.starMapJump(t)
+              else {
+                this.starMap.selected = t
+                this.audio.blip(880, 0.06, 'sine', 0.06)
+              }
+            }
+          }
+          this.pointer.mapDrag = false
+          this.canvas.style.cursor = 'crosshair'
+        }
+        return
+      }
       if (e && e.button === 2) this.pointer.right = false
       else this.pointer.down = false
     }
@@ -380,10 +450,18 @@ export class Game {
       this.state.mouseMode = this.mouseMode
     }
 
+    this.onWheel = (e) => {
+      if (this.starMap && this.starMap.open) {
+        e.preventDefault()
+        this.starMap.zoom(e.deltaY)
+      }
+    }
+
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
     window.addEventListener('mousemove', this.onMouseMove)
     window.addEventListener('mouseup', this.onMouseUp)
+    window.addEventListener('wheel', this.onWheel, { passive: false })
     window.addEventListener('blur', this.onBlur)
     window.addEventListener('pointerlockchange', this.onPointerLock)
     document.addEventListener('pointerlockerror', this.onLockError)
@@ -430,11 +508,54 @@ export class Game {
     )
   }
 
+  // M：打开 / 关闭三维星图（独立场景，打开时游戏逻辑暂停）
   toggleMap () {
-    this.mapMode = this.mapMode === 'local' ? 'galaxy' : 'local'
-    this.state.mapMode = this.mapMode
-    this.nextMapUpdate = 0
-    this.audio.blip(this.mapMode === 'galaxy' ? 620 : 400, 0.06, 'sine', 0.06)
+    const open = !this.starMap.open
+    this.starMap.setOpen(open)
+    this.state.starMap = this.buildStarMapState()
+    this.audio.blip(open ? 620 : 400, 0.08, 'sine', 0.07)
+    if (open) {
+      if (document.pointerLockElement) document.exitPointerLock()
+      this.alert('三维星图 — 拖动旋转 · 滚轮缩放 · 点击选中 · 空格跃迁', 'info')
+    }
+  }
+
+  closeMap () {
+    if (!this.starMap.open) return
+    this.starMap.setOpen(false)
+    this.state.starMap = null
+  }
+
+  // 星图里选定目标后跳过去：行星 → 近地轨道，恒星 → 1.35 AU
+  starMapJump (target) {
+    const t = target || this.starMap.selected || this.starMap.hover
+    if (!t) { this.alert('星图：先选中一个目标', 'warn'); return }
+    if (t.kind === 'sun') {
+      this.alert('太阳在星图上是个空洞 — 它不存在了，跃迁无法锁定', 'warn')
+      this.audio.alarm()
+      return
+    }
+    const w = this.warp
+    if (w.phase === 'transit') return
+    const dist = t.pos.distanceTo(this.ship.position)
+    const cost = this.warpCostFor(t, dist)
+    if (!this.ship.dev && this.ship.fuel < cost) {
+      this.alert(`燃料不足：这次跃迁需要 ${cost.toFixed(0)}%`, 'danger')
+      return
+    }
+    w.pending = { ...t, cost, fromMap: true }
+    this.closeMap()
+    w.phase = 'transit'
+    w.t = 0
+    w.teleported = false
+    w.charge = 1
+    this.audio.boom(0.5)
+    this.shake(0.7, 1.0)
+  }
+
+  warpCostFor (t, dist) {
+    if (t.kind === 'planet') return 6
+    return clamp(4 + (dist / LY) * 1.4, 6, 40)
   }
 
   // ── 设定航向 / 自动对准 ────────────────────────────────────────────────
@@ -776,12 +897,94 @@ export class Game {
     return true
   }
 
+  // 机头正前方（准星）能锁定的目标：先看太阳系行星，再看恒星。
+  // 行星的判定锥很窄（dot 0.9993 ≈ 2.1°），否则 1 AU 外的地球会一直被"吸"在准星上。
+  pickAimTarget () {
+    const s = this.ship
+    const fwd = s.forward()
+    let best = null
+    let bestDot = 0.9993
+    for (const b of this.solarSystem.bodies) {
+      const to = b.holder.position.clone().sub(s.position)
+      const d = to.length()
+      if (d < b.radius * 4) continue
+      const dot = to.normalize().dot(fwd)
+      if (dot > bestDot) {
+        bestDot = dot
+        best = {
+          kind: 'planet',
+          id: 'solar:' + b.data.id,
+          name: b.data.name,
+          pos: b.holder.position.clone(),
+          body: b,
+          radius: b.radius,
+          color: 0x9fd8ff
+        }
+      }
+    }
+    if (best) return best
+    bestDot = WARP_CONE
+    for (const st of this.galaxy.stars) {
+      const to = st.pos.clone().sub(s.position)
+      const d = to.length()
+      if (d < WARP_ARRIVE * 1.2) continue
+      const dot = to.normalize().dot(fwd)
+      if (dot > bestDot) { bestDot = dot; best = st }
+    }
+    return best
+  }
+
+  // 每帧刷准星目标（T 键锁定，空格跃迁）
+  updateAim () {
+    const t = this.pickAimTarget()
+    this.aimTarget = t
+    if (this.aimLock && (!t || t.id !== this.aimLock.id)) {
+      // 锁定的目标已经不在准星里：保持锁定，但距离照实刷
+      this.aimLock.pos = this.aimLock.body ? this.aimLock.body.holder.position : this.aimLock.pos
+    }
+  }
+
+  // T 键：锁定 / 解除锁星
+  toggleAimLock () {
+    if (this.aimLock) {
+      this.aimLock = null
+      this.audio.blip(360, 0.08, 'sine', 0.06)
+      this.alert('目标锁定已解除', 'info')
+      return
+    }
+    const t = this.aimTarget || this.pickAimTarget()
+    if (!t) { this.alert('准星前方没有可锁定目标 — 把机头对准星体', 'warn'); return }
+    this.aimLock = t
+    this.audio.blip(980, 0.12, 'sine', 0.08)
+    const d = t.pos.distanceTo(this.ship.position)
+    this.alert(
+      t.kind === 'planet'
+        ? `锁定 ${t.name} · ${(d / AU).toFixed(4)} AU — 空格跃迁投送近地轨道`
+        : `锁定 ${t.name}（HIP ${t.hip}）· ${(d / LY).toFixed(2)} ly — 空格跃迁`,
+      'info'
+    )
+  }
+
   pickWarpTarget () {
     const s = this.ship
+    // 手动锁定的目标优先（星图 / T 键）
+    if (this.aimLock && this.aimLock.pos.distanceTo(s.position) > (this.aimLock.radius || 0) * 3 + WARP_ARRIVE * 0.2) {
+      return this.aimLock.kind === 'planet'
+        ? { ...this.aimLock, pos: this.aimLock.body.holder.position }
+        : this.aimLock
+    }
     // 设定了航向就以航向为准，不再要求机头对准（自动对准会把它转过来）
     if (this.heading && this.heading.pos.distanceTo(s.position) > WARP_ARRIVE * 1.2) {
       return this.heading
     }
+    // 准星里的行星：近距离（同一轨道附近）才让行星压过恒星，
+    // 否则站在地球旁边瞄准火星时，程序会跑去跳一颗几百光年外的恒星
+    const aim = this.aimTarget
+    if (aim && aim.kind === 'planet') {
+      const d = aim.pos.distanceTo(s.position)
+      if (d < 6 * AU) return { ...aim, pos: aim.body.holder.position }
+    }
+    if (aim && aim.kind === 'star') return aim
     const fwd = s.forward()
     let best = null
     let bestDot = WARP_CONE
@@ -838,7 +1041,9 @@ export class Game {
     if (w.phase === 'transit') {
       w.t += dt
       const p = clamp(w.t / WARP_TRANSIT, 0, 1)
-      this.ship.velocity.set(0, 0, 0)
+      // 穿越过程中冻结运动；但落地之后不能再清速度，否则近地轨道投送给的
+      // 圆轨道速度会被接下来的几帧抹成 0，船直接从轨道上掉下来
+      if (!w.teleported) this.ship.velocity.set(0, 0, 0)
       this.ship.angularVelocity.multiplyScalar(0.9)
       if (!w.teleported && p >= 0.46) {
         w.teleported = true
@@ -857,7 +1062,22 @@ export class Game {
     const s = this.ship
     const w = this.warp
     const fwd = s.forward()
-    const target = w.target
+    const pending = w.pending
+    w.pending = null
+    this.aimLock = null
+
+    // 行星目标：直接投送到近地轨道（一次跃迁到位，不再"落到旁边再飞过去"）
+    if (pending && pending.kind === 'planet') {
+      this.jumpToLowOrbit(pending)
+      return
+    }
+
+    const target = pending || w.target
+    // 准星锁定 / 星图选中的行星：都走近地轨道投送
+    if (target && target.kind === 'planet') {
+      this.jumpToLowOrbit(target)
+      return
+    }
     const delta = new THREE.Vector3()
 
     if (target) {
@@ -878,7 +1098,8 @@ export class Game {
     const maxR = GALAXY_RADIUS * 1.08
     if (s.position.length() > maxR) s.position.setLength(maxR)
     s.velocity.copy(fwd).multiplyScalar(s.cruise ? 1300 : 160)
-    s.fuel = s.dev ? MAX_FUEL : Math.max(0, s.fuel - WARP_FUEL_COST)
+    const cost = (pending && pending.cost) || WARP_FUEL_COST
+    s.fuel = s.dev ? MAX_FUEL : Math.max(0, s.fuel - cost)
 
     this.state.flash = 1
     this.state.jumps = (this.state.jumps || 0) + 1
@@ -907,6 +1128,74 @@ export class Game {
 
     // 偶尔直接跳进一场交火现场
     if (Math.random() < 0.35) this.spawnSkirmish(1800 + Math.random() * 2200)
+  }
+
+  /**
+   * 近地轨道投送：把飞船放到行星 1.10R 的高度，并直接给一个圆轨道速度。
+   * 真实 μ 下这个速度是 sqrt(μ/r)（地球 1.10R 处约 1600 u/s，低于 MAX_SPEED 2400），
+   * 所以落地就在绕转，不会一头栽下去；玩家想降落就自己反推减速。
+   */
+  jumpToLowOrbit (t) {
+    // 必须等本帧行星位置定稿后再落点：跃迁是 update 的前半段，
+    // 而太阳系位置在 update 末尾才算完。当场落点会拿上一帧的行星位置，
+    // 这一帧的行星随后就飞出上百个半径，轨道直接泡汤。
+    this.pendingOrbit = t
+  }
+
+  /** 真正执行落轨。只允许在 solarSystem.update 之后调用。 */
+  _insertLowOrbit (t) {
+    const s = this.ship
+    const b = t.body
+    if (!b) return
+    const R = b.dispRadius || b.radius
+    const center = b.holder.position
+
+    // 接近方向：从飞船当前所在方位切入，落点就在玩家看得见的那一面
+    const dir = s.position.clone().sub(center)
+    if (dir.lengthSq() < 1e-6) dir.set(1, 0, 0)
+    dir.normalize()
+    dir.y += 0.18
+    dir.normalize()
+
+    const altR = 1.09 + Math.random() * 0.03
+    const r = R * altR
+    s.position.copy(center).addScaledVector(dir, r)
+
+    // 圆轨道速度：真 μ，切向沿轨道方向
+    const mu = b.mu || 0
+    const v = mu > 0 ? Math.sqrt(mu / r) : 0
+    const tang = new THREE.Vector3(0, 1, 0).cross(dir)
+    if (tang.lengthSq() < 1e-8) tang.set(1, 0, 0)
+    tang.normalize()
+    // 圆轨道速度走 gravVel（惯性通道），不走 s.velocity：
+    // 后者归飞行辅助管，辅助会把"侧向漂移"当成需要刹掉的东西，一秒就把轨道抹平。
+    s.velocity.set(0, 0, 0)
+    s.angularVelocity.set(0, 0, 0)
+    if (!this.gravVel) this.gravVel = new THREE.Vector3()
+    this.gravVel.copy(tang).multiplyScalar(v * 0.985)
+
+    // 机头顺着轨道方向、再压低约 20° 看向地面：
+    // 纯切向时星球全挤在画面一侧，压低一点才有"贴地飞"的压迫感
+    const nose = tang.clone().multiplyScalar(0.94).addScaledVector(dir, -0.34).normalize()
+    s.root.quaternion.copy(this.aimQuaternion(nose))
+
+    const cost = (t.cost) || WARP_FUEL_COST
+    s.fuel = s.dev ? MAX_FUEL : Math.max(0, s.fuel - cost)
+
+    this.state.flash = 1
+    this.state.jumps = (this.state.jumps || 0) + 1
+    this.state.lastJump = { dist: 0, target: b.data.name + ' · 近地轨道' }
+    this.shake(1.3, 1.6)
+    this.audio.boom(0.9)
+    this.placePhantom()
+    if (this.mission && this.mission.onWarp) this.mission.onWarp(new THREE.Vector3())
+
+    const altKm = Math.round((r - b.radius) * KM_PER_UNIT)
+    this.alert(
+      `近地轨道投送完成 · ${b.data.name} · 高度 ${altKm.toLocaleString()} km · 圆轨道 ${v.toFixed(0)} u/s`,
+      'info'
+    )
+    if (Math.random() < 0.22) this.spawnSkirmish(2400 + Math.random() * 2000)
   }
 
   // ── 生命周期 ──────────────────────────────────────────────────────────
@@ -967,6 +1256,7 @@ export class Game {
     window.removeEventListener('keyup', this.onKeyUp)
     window.removeEventListener('mousemove', this.onMouseMove)
     window.removeEventListener('mouseup', this.onMouseUp)
+    window.removeEventListener('wheel', this.onWheel)
     window.removeEventListener('blur', this.onBlur)
     window.removeEventListener('pointerlockchange', this.onPointerLock)
     document.removeEventListener('pointerlockerror', this.onLockError)
@@ -1082,6 +1372,19 @@ export class Game {
     if (!this.running) return
     this.raf = requestAnimationFrame(this.loop)
     const dt = Math.min(this.clock.getDelta(), 0.05)
+
+    // 星图：模拟暂停，只更新星图自己的相机与选中态，然后单独渲染它的场景
+    if (this.starMap && this.starMap.open) {
+      this.starMap.update(dt, this.ship.position)
+      this._smT = (this._smT || 0) + dt
+      if (this._smT > 0.1) {
+        this._smT = 0
+        this.state.starMap = this.buildStarMapState()
+      }
+      this.renderer.render(this.starMap.scene, this.starMap.camera)
+      return
+    }
+
     if (this.paused) {
       this.composer.render()
       return
@@ -1092,7 +1395,22 @@ export class Game {
 
   update (dt) {
     this.elapsed += dt
-    this.days += (dt * TIME_SCALE) / 86400
+    // 局部惯性系：贴近某颗行星时冻结太阳系计时。
+    // TIME_SCALE 5e5 下行星每秒跑 3e9 单位（地球 30 km/s × 5e5），一帧就能挪出
+    // 几十个行星半径；任何"随行星一起动"的近似都会在几帧内把轨道甩飞。
+    // 靠近时把公转停住，轨道就精确了，视觉上也看不出来（此时满屏都是这颗星）。
+    // 带回差：<9R 冻结、>14R 解冻，避免在阈值上反复震荡。
+    if (!this.orbitHold) this.orbitHold = false
+    let nearRel = Infinity
+    for (const b of this.solarSystem.bodies) {
+      const R = b.dispRadius || b.radius
+      const d = this.ship.position.distanceTo(b.holder.position) / Math.max(R, 1)
+      if (d < nearRel) nearRel = d
+    }
+    if (nearRel < 9) this.orbitHold = true
+    else if (nearRel > 14) this.orbitHold = false
+
+    if (!this.orbitHold) this.days += (dt * TIME_SCALE) / 86400
     const s = this.ship
 
     // 输入 → 操纵量
@@ -1166,6 +1484,7 @@ export class Game {
 
     // 跃迁状态机（在飞船物理之前，方便在穿越时冻结运动）
     this.updateWarp(dt)
+    this.updateAim()
     const warping = this.warp.phase === 'transit'
 
     const exposure = 0
@@ -1192,9 +1511,11 @@ export class Game {
     if (!this.frameVec) this.frameVec = new THREE.Vector3()
     if (!this.gravVel) this.gravVel = new THREE.Vector3()
     if (s.alive && !warping) {
-      // 局部参考系：贴着行星飞时跟着它一起公转，否则行星一秒钟跑 120 u，
+      // 局部参考系：贴着行星飞时跟着它一起公转，否则行星一秒钟跑 3e9 单位，
       // 比飞船极速还快，永远追不上（更不可能绕转）。
-      const fk = this.solarSystem.localFrame(s.position, this.frameVec)
+      // orbitHold（贴近时冻结公转）期间行星本身不动，随动必须归零 ——
+      // 否则会拿上一帧残留的行星速度把船平推出去一个行星半径的量级。
+      const fk = this.orbitHold ? 0 : this.solarSystem.localFrame(s.position, this.frameVec)
       if (fk > 0.001) s.position.addScaledVector(this.frameVec, dt)
 
       const g = this.solarSystem.gravityAt(s.position, this.gravVec)
@@ -1202,7 +1523,11 @@ export class Game {
       // 否则辅助会在半秒内把它刹车到 0，人就永远掉不下去、也绕不起来。
       if (g.total > 2e-3) {
         this.gravVel.addScaledVector(this.gravVec.normalize(), g.total * dt)
-        if (this.gravVel.length() > 55) this.gravVel.setLength(55)
+        // 上限跟着真实尺度走：地球低轨圆速度 1600 u/s、逃逸 2385 u/s，
+        // 老版本按"55 u/s 全宇宙"截断会让任何轨道在几帧内被抹掉。
+        if (this.gravVel.length() > CRUISE_MAX_SPEED + 260) {
+          this.gravVel.setLength(CRUISE_MAX_SPEED + 260)
+        }
       } else {
         this.gravVel.multiplyScalar(Math.max(0, 1 - dt * 1.5))
       }
@@ -1255,6 +1580,13 @@ export class Game {
     // 全局
     this.sun.update(dt, this.elapsed)
     this.solarSystem.update(this.days, dt)
+    // 落轨放在这里：行星位置刚刚定稿，落点和圆轨道速度才是同一瞬间的
+    if (this.pendingOrbit) {
+      const t = this.pendingOrbit
+      this.pendingOrbit = null
+      this._insertLowOrbit(t)
+      this.orbitHold = true
+    }
     // 逼近放大 + LOD + 地面高度：飞船越靠近行星，行星按视觉尺度生长
     this.solarSystem.updateApproach(s.position, dt)
     // 地表层：补丁、植被、天空穹顶（只在低空接管）。
@@ -1603,6 +1935,66 @@ export class Game {
     this.fillLight.target.position.copy(s.position)
   }
 
+  // 准星目标：给 HUD 的方括号标记用（屏幕百分比坐标）
+  buildAimState () {
+    const t = this.aimLock || this.aimTarget
+    if (!t) return null
+    const pos = t.body ? t.body.holder.position : t.pos
+    if (!pos) return null
+    const d = pos.distanceTo(this.ship.position)
+    const v = pos.clone().project(this.camera)
+    const onScreen = v.z > -1 && v.z < 1 && Math.abs(v.x) < 1.15 && Math.abs(v.y) < 1.15
+    return {
+      name: t.name,
+      kind: t.kind,
+      locked: !!this.aimLock,
+      onScreen,
+      x: (v.x * 0.5 + 0.5) * 100,
+      y: (-v.y * 0.5 + 0.5) * 100,
+      distAU: d / AU,
+      distLy: d / LY,
+      fuel: this.warpCostFor(t, d),
+      radiusKm: t.kind === 'planet' ? Math.round(t.radius * KM_PER_UNIT) : 0,
+      ly: t.ly || 0
+    }
+  }
+
+  buildStarMapState () {
+    const sm = this.starMap
+    if (!sm) return null
+    const pack = (t) => {
+      if (!t) return null
+      const d = t.pos.distanceTo(this.ship.position)
+      return {
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        ly: t.ly || 0,
+        hip: t.hip || 0,
+        distLy: d / LY,
+        distAU: d / AU,
+        fuel: this.warpCostFor(t, d),
+        color: '#' + new THREE.Color(t.color || 0x9fd8ff).getHexString(),
+        planets: t.kind === 'star'
+          ? ((this.starSystems.specs.get(t.id) || {}).planets || []).length
+          : (t.kind === 'planet' ? 1 : 0),
+        visited: t.kind === 'star' ? this.galaxy.visited.has(t.id) : false
+      }
+    }
+    const zoomLabel = sm.dist > 4e12
+      ? '压缩 ' + (sm.dist / LY).toFixed(1) + ' ly'
+      : sm.dist > 1e9
+        ? (sm.dist / AU).toFixed(3) + ' AU'
+        : Math.round(sm.dist / UNITS_PER_KM).toLocaleString() + ' km'
+    return {
+      hover: pack(sm.hover),
+      selected: pack(sm.selected),
+      labels: sm.projectLabels(8),
+      zoom: zoomLabel,
+      fuel: this.ship.dev ? Infinity : this.ship.fuel
+    }
+  }
+
   pushState (exposure) {
     const s = this.ship
     const st = this.state
@@ -1629,6 +2021,8 @@ export class Game {
     st.mapMode = this.mapMode
     st.mouseMode = this.mouseMode
     st.lockFailed = this.lockFailed
+    st.aim = this.buildAimState()
+    if (this.starMap && this.starMap.open) st.starMap = this.buildStarMapState()
     st.heading = this.heading
       ? {
           name: this.heading.name,
@@ -1680,11 +2074,13 @@ export class Game {
       charge: wState.charge,
       cooldown: wState.cooldown,
       target: wState.target ? wState.target.name : '',
-      targetHip: wState.target ? 'HIP ' + wState.target.hip : '',
+      targetHip: wState.target && wState.target.hip ? 'HIP ' + wState.target.hip : '',
       targetSky: wState.target
-        ? `RA ${wState.target.ra.toFixed(2)}° · Dec ${wState.target.dec >= 0 ? '+' : ''}${wState.target.dec.toFixed(2)}°`
+        ? (typeof wState.target.ra === 'number'
+            ? `RA ${wState.target.ra.toFixed(2)}° · Dec ${wState.target.dec >= 0 ? '+' : ''}${wState.target.dec.toFixed(2)}°`
+            : (wState.target.kind === 'planet' ? '近地轨道投送' : ''))
         : '',
-      targetRealLy: wState.target ? wState.target.ly : 0,
+      targetRealLy: wState.target && wState.target.ly ? wState.target.ly : 0,
       targetLy: wState.target ? worldToLy(wState.target.pos.distanceTo(s.position)) : 0,
       range: worldToLy(WARP_RANGE),
       ready: this.ship.dev || this.ship.fuel >= WARP_FUEL_COST

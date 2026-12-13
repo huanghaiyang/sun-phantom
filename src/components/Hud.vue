@@ -5,7 +5,20 @@ import OrbitMap from './OrbitMap.vue'
 const props = defineProps({
   s: { type: Object, required: true }
 })
-const emit = defineEmits(['pick-star'])
+const emit = defineEmits(['pick-star', 'map-jump', 'map-close'])
+
+const map = computed(() => props.s.starMap || null)
+const mapHover = computed(() => (map.value && (map.value.hover || map.value.selected)) || null)
+const aim = computed(() => props.s.aim || null)
+const aimLabel = computed(() => {
+  const a = aim.value
+  if (!a) return ''
+  if (a.kind === 'planet') {
+    const au = a.distAU
+    return au < 0.02 ? (au * 1.496e8).toFixed(0) + ' km' : au.toFixed(3) + ' AU'
+  }
+  return a.distLy.toFixed(2) + ' ly'
+})
 
 const heatClass = computed(() => (props.s.heat > 88 ? 'danger' : ''))
 const hullPct = computed(() => Math.max(0, Math.min(100, props.s.hull)))
@@ -58,7 +71,7 @@ const warpVeil = computed(() => {
 </script>
 
 <template>
-  <div class="hud">
+  <div class="hud" :class="{ 'map-open': !!map }">
     <!-- 顶部 -->
     <div class="hud-top">
       <div class="hud-panel" style="min-width: 320px; max-width: 44vw;">
@@ -90,6 +103,18 @@ const warpVeil = computed(() => {
 
     <!-- 准星 -->
     <div class="reticle"><span class="dot"></span></div>
+
+    <!-- 准星目标方括号（T 锁定 / 空格跃迁） -->
+    <div v-if="aim && aim.onScreen" class="aim-bracket" :class="{ locked: aim.locked }"
+         :style="{ left: aim.x + '%', top: aim.y + '%' }">
+      <i></i>
+      <div class="aim-info">
+        <b>{{ aim.name }}</b>
+        <span>{{ aim.kind === 'planet' ? '行星 · 近地轨道' : '恒星' }} · {{ aimLabel }}</span>
+        <em v-if="aim.locked">已锁定 · 空格跃迁</em>
+        <em v-else>T 锁定</em>
+      </div>
+    </div>
     <div class="vel-vector" v-if="velVec && velVec.ok"
          :style="{ left: velVec.x + '%', top: velVec.y + '%' }"></div>
 
@@ -279,6 +304,7 @@ const warpVeil = computed(() => {
       <span><b>C</b>巡航</span>
       <span><b>SPACE</b>跃迁</span>
       <span><b>H</b>设航向</span>
+      <span><b>T</b>锁定目标</span>
       <span><b>R</b>采矿</span>
       <span><b>左键</b>开火</span>
       <span><b>M</b>星图</span>
@@ -301,10 +327,173 @@ const warpVeil = computed(() => {
     <div class="heat-frame" :style="{ opacity: Math.max(0, (s.heat - 70) / 60) }"></div>
     <div class="heat-frame" v-if="s.cme > 0.1"
          :style="{ opacity: s.cme * 0.5, boxShadow: 'inset 0 0 180px rgba(255,160,60,0.75)' }"></div>
+
+    <!-- 三维星图（M）：3D 场景由引擎直接渲染，这里只铺一层 UI -->
+    <div v-if="map" class="starmap">
+      <div class="sm-head">
+        <div class="sm-title">三维星图 <span>/ GALAXY MAP</span></div>
+        <div class="sm-sub">视距 {{ map.zoom }} · 燃料 {{ map.fuel === null ? '—' : (map.fuel === Infinity ? '∞' : Math.round(map.fuel) + '%') }} · 已探访 {{ s.visited }}/{{ s.totalStars }}</div>
+      </div>
+
+      <div class="sm-labels">
+        <div v-for="l in map.labels" :key="l.name" class="sm-label"
+             :style="{ left: l.x + '%', top: l.y + '%' }">
+          <span class="dot"></span>{{ l.name }}<em>{{ l.ly.toFixed(1) }} ly</em>
+        </div>
+      </div>
+
+      <div class="sm-side">
+        <div class="label">目标 / TARGET</div>
+        <template v-if="mapHover">
+          <div class="sm-name" :style="{ color: mapHover.color }">{{ mapHover.name }}</div>
+          <div class="sm-row">
+            <span>{{ mapHover.kind === 'planet' ? '行星' : (mapHover.kind === 'sun' ? '幻象' : '恒星') }}</span>
+            <span v-if="mapHover.hip">HIP {{ mapHover.hip }}</span>
+            <span v-if="mapHover.visited" style="color:#7dffb0">已探访</span>
+          </div>
+          <div class="sm-row"><span>距离</span><span>{{ mapHover.distLy.toFixed(2) }} ly</span></div>
+          <div class="sm-row" v-if="mapHover.kind === 'planet'">
+            <span>行星</span><span>{{ mapHover.planets }} 目标 · 近地轨道投送</span>
+          </div>
+          <div class="sm-row" v-else-if="mapHover.kind === 'star'">
+            <span>行星系</span><span>{{ mapHover.planets }} 颗（程序化）</span>
+          </div>
+          <div class="sm-row">
+            <span>跃迁消耗</span>
+            <span :style="{ color: (map.fuel !== Infinity && map.fuel < mapHover.fuel) ? '#ff6a6a' : '#7dffb0' }">
+              {{ mapHover.fuel.toFixed(0) }}%
+            </span>
+          </div>
+          <div class="sm-hint" v-if="mapHover.kind === 'sun'">太阳已不在星图上 —— 跃迁无法锁定</div>
+          <div class="sm-actions" v-else>
+            <button class="sm-btn" @click="$emit('map-jump')">跃 迁 · SPACE</button>
+          </div>
+          <div class="sm-hint" v-if="map.selected && map.selected.id === mapHover.id">再次点击该目标 = 直接跃迁</div>
+        </template>
+        <div v-else class="sm-empty">把鼠标移到恒星或行星上</div>
+      </div>
+
+      <div class="sm-foot">
+        <span><b>拖动</b>旋转</span>
+        <span><b>滚轮</b>缩放</span>
+        <span><b>单击</b>选中</span>
+        <span><b>SPACE</b>跃迁</span>
+        <span><b>M / ESC</b>关闭</span>
+      </div>
+      <div class="sm-cross"></div>
+    </div>
   </div>
 </template>
 
 <style scoped>
+/* 星图打开时把飞行 HUD 全部让位（只留星图那一层 UI 和跃迁泛光） */
+.hud.map-open > *:not(.starmap):not(.warp-veil) { display: none !important; }
+
 .alert-enter-active, .alert-leave-active { transition: all 0.25s ease; }
 .alert-enter-from, .alert-leave-to { opacity: 0; transform: translateY(-8px); }
+
+/* ── 准星目标方括号 ─────────────────────────────────────────────── */
+.aim-bracket {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  transition: opacity .15s ease;
+}
+.aim-bracket i {
+  display: block;
+  width: 34px; height: 34px;
+  margin: -17px 0 0 -17px;
+  position: absolute; left: 0; top: 0;
+  border: 1px solid rgba(140, 215, 255, .75);
+  border-radius: 2px;
+  box-shadow: 0 0 10px rgba(90, 180, 255, .25) inset;
+  clip-path: polygon(0 0, 32% 0, 32% 4%, 4% 4%, 4% 32%, 0 32%,
+                     0 100%, 0 68%, 4% 68%, 4% 96%, 32% 96%, 32% 100%,
+                     100% 100%, 68% 100%, 68% 96%, 96% 96%, 96% 68%, 100% 68%,
+                     100% 0, 100% 32%, 96% 32%, 96% 4%, 68% 4%, 68% 0);
+}
+.aim-bracket.locked i { border-color: rgba(125, 255, 176, .95); }
+.aim-info {
+  position: absolute;
+  left: 26px; top: 20px;
+  display: flex; flex-direction: column; gap: 1px;
+  font-family: var(--mono);
+  white-space: nowrap;
+  text-shadow: 0 0 8px rgba(0, 0, 0, .85);
+}
+.aim-info b { font-size: 11px; letter-spacing: .16em; color: #eaf7ff; font-weight: 600; }
+.aim-info span { font-size: 9px; letter-spacing: .12em; color: rgba(150, 205, 232, .8); }
+.aim-info em { font-size: 8px; letter-spacing: .18em; color: rgba(111, 227, 255, .85); font-style: normal; }
+.aim-bracket.locked .aim-info em { color: #7dffb0; }
+
+/* ── 三维星图 ───────────────────────────────────────────────────── */
+.starmap {
+  position: absolute; inset: 0;
+  pointer-events: none;
+  font-family: var(--mono);
+}
+.sm-head {
+  position: absolute; left: 34px; top: 26px;
+}
+.sm-title {
+  font-size: 15px; letter-spacing: .3em; color: #dff3ff; font-weight: 500;
+}
+.sm-title span { color: rgba(120, 185, 215, .55); font-size: 10px; letter-spacing: .24em; }
+.sm-sub {
+  margin-top: 4px; font-size: 9px; letter-spacing: .18em;
+  color: rgba(140, 195, 222, .65);
+}
+.sm-labels { position: absolute; inset: 0; }
+.sm-label {
+  position: absolute; transform: translate(-50%, -50%);
+  font-size: 9px; letter-spacing: .12em; color: rgba(205, 232, 250, .8);
+  white-space: nowrap; text-shadow: 0 0 8px rgba(0, 0, 0, .9);
+}
+.sm-label .dot {
+  display: inline-block; width: 3px; height: 3px; margin-right: 5px;
+  background: rgba(160, 220, 255, .9); border-radius: 50%; vertical-align: middle;
+}
+.sm-label em {
+  font-style: normal; margin-left: 5px; color: rgba(120, 175, 205, .55); font-size: 8px;
+}
+.sm-side {
+  position: absolute; right: 34px; top: 26px; width: 250px;
+  background: linear-gradient(180deg, rgba(6, 20, 32, .82), rgba(4, 12, 20, .55));
+  border: 1px solid rgba(111, 227, 255, .18);
+  padding: 12px 14px 14px;
+  pointer-events: auto;
+  backdrop-filter: blur(6px);
+}
+.sm-name { font-size: 17px; letter-spacing: .06em; margin: 6px 0 8px; }
+.sm-row {
+  display: flex; justify-content: space-between; gap: 10px;
+  font-size: 9px; letter-spacing: .12em; color: rgba(160, 205, 228, .75);
+  margin: 3px 0;
+}
+.sm-row span:last-child { color: rgba(224, 242, 255, .92); }
+.sm-hint {
+  margin-top: 8px; font-size: 8px; letter-spacing: .14em; line-height: 1.5;
+  color: rgba(255, 178, 120, .8);
+}
+.sm-actions { margin-top: 12px; }
+.sm-btn {
+  width: 100%; padding: 9px 0;
+  font-family: var(--mono); font-size: 10px; letter-spacing: .28em;
+  color: #04141c; background: linear-gradient(180deg, #8ff0c0, #57d8a0);
+  border: none; cursor: pointer; font-weight: 600;
+}
+.sm-btn:hover { filter: brightness(1.12); }
+.sm-empty { margin-top: 10px; font-size: 9px; letter-spacing: .14em; color: rgba(140,185,210,.5); }
+.sm-foot {
+  position: absolute; left: 50%; bottom: 26px; transform: translateX(-50%);
+  display: flex; gap: 22px;
+  font-size: 9px; letter-spacing: .16em; color: rgba(150, 200, 225, .55);
+}
+.sm-foot b { color: rgba(210, 238, 255, .95); font-weight: 600; margin-right: 4px; }
+.sm-cross {
+  position: absolute; left: 50%; top: 50%; width: 26px; height: 26px;
+  margin: -13px 0 0 -13px;
+  border: 1px solid rgba(111, 227, 255, .22);
+  border-radius: 50%;
+}
 </style>

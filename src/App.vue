@@ -31,6 +31,8 @@ const state = reactive({
   markers: [],
   alerts: [],
   orbitMap: null,
+  starMap: null,
+  aim: null,
   flash: 0,
   dialogueSeq: 0,
   log: [],
@@ -136,7 +138,9 @@ onBeforeUnmount(() => {
 
     <template v-if="screen !== 'intro'">
       <Hud v-if="screen === 'playing' || screen === 'paused'" :s="state"
-         @pick-star="(st) => game && game.setHeadingFromMap(st)" />
+         @pick-star="(st) => game && game.setHeadingFromMap(st)"
+         @map-jump="() => game && game.starMapJump()"
+         @map-close="() => game && game.closeMap()" />
       <DialogueBox
         v-if="screen === 'playing' || screen === 'paused'"
         :speaker="dlg.speaker"
