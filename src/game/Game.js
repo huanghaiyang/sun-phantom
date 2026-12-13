@@ -27,6 +27,7 @@ import { DustFlow } from './DustFlow.js'
 import { NebulaField } from './NebulaField.js'
 import { sectorAt } from './sector.js'
 import { StarSystems } from './StarSystems.js'
+import { SpatialIndex, SCAN_PRESETS } from './SpatialIndex.js'
 import { StarMap } from './StarMap.js'
 import { Mission } from './Mission.js'
 import { AudioFX } from './AudioFX.js'
@@ -145,6 +146,8 @@ export class Game {
     this.galaxy.onStarsReady = (list) => {
       this.starSystems.setPool(list)
       if (this.starMap) this.starMap.invalidateStars()
+      // 星表到货 = 天体数量从 22 星系涨到 1 万，空间库要按新编目重建
+      this.initSpatial(true)
     }
     if (this.galaxy.all) this.starSystems.setPool(this.galaxy.all)
     this.mining = { progress: 0, id: null, holding: false }
@@ -238,6 +241,175 @@ export class Game {
     this.station = new RelayStation(this.scene, this.stationPos)
 
     this.state.stationPos = { x: this.stationPos.x, y: this.stationPos.y, z: this.stationPos.z }
+
+    // 银河天体的空间向量库：全银河编目（1 万星系 + 行星 / 卫星 / 黑洞 / 星云）
+    this.spatial = new SpatialIndex()
+    this.spatialView = null
+    this.spatialInit = false
+    this._spatialBusy = false
+    this.nextSpatialUpdate = 0
+    // 星表是异步到的：先给 4 秒，期间没到货就按当前星池（22 颗具名恒星）先编目，
+    // 等 onStarsReady 再按 1 万颗重建一次。
+    this._spatialTimer = setTimeout(() => this.initSpatial(), 4000)
+  }
+
+  /**
+   * 编目 + 入库（异步，不挡启动）。
+   * 服务端是 Vite 中间件里的 LanceDB；构建产物里没有它，会自动降级为内存检索。
+   */
+  async initSpatial (force = false) {
+    if (!this.solarSystem || !this.spatial) {
+      // 构造还没走完（星表极快到货时会出现），下一拍再来
+      setTimeout(() => this.initSpatial(force), 200)
+      return
+    }
+    if (this.spatialInit && !force) return
+    if (this._spatialBuilding) {
+      // 重建请求撞上正在进行的编目：记一笔，等这一轮结束再补一次（星表随时可能到货）
+      if (force) this._spatialPending = true
+      return
+    }
+    if (this._spatialTimer) { clearTimeout(this._spatialTimer); this._spatialTimer = null }
+    // 星表（hiparcos.json）是异步拉取的：只有 NAMED 那二十来颗时建库，
+    // 会把十万行的库覆盖成"22 星系 / 213 天体"，之后所有查询都错。
+    // 等到全量星池到货再编目，最多等 30 秒。
+    if (this.galaxy.allStars().length < 1000) {
+      this._spatialWait = (this._spatialWait || 0) + 1
+      if (this._spatialWait < 60) {
+        setTimeout(() => this.initSpatial(force), 500)
+        return
+      }
+    }
+    this._spatialWait = 0
+    this.spatialInit = true
+    this._spatialBuilding = true
+    try {
+      const res = await this.spatial.ensureCatalog(this.galaxy, this.starSystems, {
+        solarSystem: this.solarSystem,
+        blackHole: this.blackHole,
+        nebula: this.nebula,
+        stationPos: this.stationPos
+      })
+      this.state.spatialReady = true
+      const c = this.spatial.counts
+      const tag = this.spatial.mode === 'lancedb'
+        ? `LanceDB 就绪 · 星系 ${c.systems.toLocaleString()} · 天体 ${c.bodies.toLocaleString()}`
+        : `空间索引离线（${this.spatial.error}）· 内存检索 ${c.bodies.toLocaleString()} 天体`
+      this.alert(tag, this.spatial.mode === 'lancedb' ? 'info' : 'danger')
+      this.refreshSpatial()
+    } catch (e) {
+      this.spatial.error = e.message
+      this.alert('空间索引入库失败：' + e.message, 'danger')
+    } finally {
+      this._spatialBuilding = false
+      if (this._spatialPending) {
+        this._spatialPending = false
+        this.initSpatial(true)
+      }
+    }
+  }
+
+  /** 当前所在的坐标系：恒星系（船尺度，几千单位）还是太阳系（真实 AU 尺度） */
+  systemContext () {
+    const pos = this.ship.position
+    const near = this.galaxy._nearest || this.galaxy.nearest(pos)
+    // 星表恒星的行星系半径是 2600–11000，抵达点在外圈还更远；
+    // 6 万单位内都算"在这颗星的系里"，否则飞出去一点就被判回太阳系
+    if (near && near.star && near.dist < 60000) {
+      return {
+        systemId: near.star.id,
+        systemName: near.star.name,
+        localPos: pos.clone().sub(near.star.pos),
+        star: near.star,
+        dist: near.dist
+      }
+    }
+    const sunPos = this.sun.group.position
+    const dSun = pos.distanceTo(sunPos)
+    if (dSun < 60 * AU) {
+      return {
+        systemId: 'sol',
+        systemName: '太阳系',
+        localPos: pos.clone().sub(sunPos),
+        star: null,
+        dist: dSun
+      }
+    }
+    return { systemId: null, systemName: '', localPos: null, star: near ? near.star : null, dist: near ? near.dist : Infinity }
+  }
+
+  /** 低频刷新"最近星系 / 本系最近天体"（1.2s 一次，走的是库里的 ANN） */
+  async refreshSpatial () {
+    if (this._spatialBusy || !this.spatial.ready) return
+    this._spatialBusy = true
+    try {
+      const pos = this.ship.position
+      const ctx = this.systemContext()
+      const rows = await this.spatial.nearestSystems(pos, 5)
+      let qms = this.spatial.lastQueryMs
+      const bodies = ctx.systemId ? await this.spatial.nearestBodies(ctx.localPos, ctx.systemId, 3) : []
+      qms += ctx.systemId ? this.spatial.lastQueryMs : 0
+      this.spatialView = {
+        system: ctx.systemName,
+        systems: rows.map((r) => ({
+          id: r.id, name: r.name, ly: worldToLy(r.distance), visited: r.visited,
+          planets: r.planets, color: r.color
+        })),
+        bodies: bodies.map((b) => ({
+          name: b.name, kind: b.kind, type: b.type,
+          dist: b.distance, radiusKm: b.radius_km, ring: b.ring
+        })),
+        queryMs: qms
+      }
+    } catch (e) {
+      this.spatialView = { error: e.message, systems: [], bodies: [], queryMs: 0 }
+    } finally {
+      this._spatialBusy = false
+    }
+  }
+
+  /**
+   * N：深空扫描。按预设依次切换，前几档是"星系级过滤 + 星系内精查"的两级查询：
+   * 先让 LanceDB 在 systems 表里找最近一个满足条件的星系，再进 bodies 表找具体天体。
+   */
+  async deepScan () {
+    if (!this.spatial.ready) {
+      this.alert('空间索引还在编目，稍等一秒', 'info')
+      return
+    }
+    const preset = SCAN_PRESETS[this.spatial.scanIndex % SCAN_PRESETS.length]
+    this.spatial.scanIndex = (this.spatial.scanIndex + 1) % SCAN_PRESETS.length
+    try {
+      const res = await this.spatial.scanPreset(preset, this.ship.position, this.systemContext())
+      this.spatialView = this.spatialView || { systems: [], bodies: [], queryMs: 0 }
+      this.spatialView.queryMs = res.ms
+      const t = res.target
+      if (preset.id === 'systems') {
+        const top = res.rows[0]
+        this.alert(`扫描「${preset.label}」：${top.name} · ${top.ly.toFixed(1)} ly · ${res.ms} ms`, 'info')
+        const star = this.spatial.starById.get(top.id)
+        if (star) this.setHeading(star, { silent: true })
+      } else if (t) {
+        if (t.kind === 'blackhole' || t.kind === 'nebula' || t.kind === 'station' || preset.galaxyLevel) {
+          const p = res.rows[0]
+          this.alert(`扫描「${preset.label}」：${p.name} · 距离 ${(p.distance / AU).toFixed(1)} AU · ${res.ms} ms`, 'info')
+        } else if (t.local) {
+          // 本星系内命中：距离用公里/单位读数，不再报 ly
+          const km = (t.distance / UNITS_PER_KM)
+          const label = km > 1e6 ? (km / 1e8).toFixed(2) + ' AU' : Math.round(km).toLocaleString() + ' km'
+          this.alert(`扫描「${preset.label}」：${t.name}（${t.starName}）· ${label} · ${res.ms} ms`, 'info')
+        } else {
+          this.alert(`扫描「${preset.label}」：${t.name}（${t.starName}）· ${t.ly.toFixed(1)} ly · ${res.ms} ms`, 'info')
+          const star = this.spatial.starById.get(t.starId)
+          if (star) this.setHeading(star, { silent: true })
+        }
+      } else {
+        this.alert(`扫描「${preset.label}」：银河里没有匹配的天体`, 'danger')
+      }
+      this.audio.blip(520, 0.12, 'sine', 0.07)
+    } catch (e) {
+      this.alert('扫描失败：' + e.message, 'danger')
+    }
   }
 
   setupPost () {
@@ -301,6 +473,8 @@ export class Game {
       if (e.code === 'KeyT' && !e.repeat) this.toggleAimLock()
       // G：开发者模式（无限推进 / 无限燃料 / 免伤），调试与观光用
       if (e.code === 'KeyG' && !e.repeat) this.toggleDevMode()
+      // N：深空扫描 — 在空间库里按类型找最近的天体（星系 / 气巨 / 带环 / 可着陆 / 冰 / 黑洞 / 星云）
+      if (e.code === 'KeyN' && !e.repeat) this.deepScan()
       // O：轨道线开关（默认关，关掉以后天空里不会再横着一根线）
       if (e.code === 'KeyO' && !e.repeat) {
         const on = this.solarSystem.toggleOrbits()
@@ -902,6 +1076,8 @@ export class Game {
     if (this.galaxy.visited.has(near.star.id)) return false
     this.galaxy.visited.add(near.star.id)
     this.state.visited = this.galaxy.visited.size
+    // 库里的 visited 同步置真：HUD 的"最近星系"列表与探访统计都从库里来
+    if (this.spatial) this.spatial.markVisited(near.star.id)
     this.audio.confirm()
     const tag = fromJump ? '跃迁抵达' : '抵达'
     this.alert(`${tag} ${near.star.name} — 已探访 ${this.galaxy.visited.size}/${this.galaxy.allStars().length} 颗恒星`, 'info')
@@ -1703,6 +1879,12 @@ export class Game {
       if (a.ttl <= 0) this.state.alerts.splice(i, 1)
     }
 
+    // 空间库低频刷新：最近星系 / 本系最近天体（ANN + SQL 过滤，1.2s 一次足够）
+    if (this.spatial && this.spatial.ready && this.elapsed > this.nextSpatialUpdate) {
+      this.nextSpatialUpdate = this.elapsed + 1.2
+      this.refreshSpatial()
+    }
+
     this.pushState(exposure)
   }
 
@@ -2201,6 +2383,20 @@ export class Game {
       })
     }
     st.markers = markers
+
+    // 空间向量库（LanceDB）：库统计 + 最近星系 + 本系最近天体 + 最近一次扫描
+    if (this.spatial) {
+      const sp = this.spatial.snapshot()
+      const view = this.spatialView || {}
+      st.spatial = {
+        ...sp,
+        nearest: view.systems || [],
+        localBodies: view.bodies || [],
+        viewError: view.error || null
+      }
+    } else {
+      st.spatial = null
+    }
 
     // 星图（低频更新）
     if (this.elapsed > this.nextMapUpdate) {

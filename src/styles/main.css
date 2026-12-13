@@ -334,7 +334,16 @@ canvas.scene {
 }
 
 .hud-left { position: absolute; left: 26px; bottom: 26px; width: 216px; z-index: 5; }
-.hud-right { position: absolute; right: 26px; bottom: 26px; width: 216px; z-index: 5; }
+/* 右栏条目随系统增加（深空索引 / 邻近星系 / 地表）：限高内滚动，
+   否则窗口一矮，最下面几行会被按键提示压掉 */
+.hud-right {
+  position: absolute; right: 26px; bottom: 26px; width: 216px; z-index: 5;
+  /* 右上角是黄道投影框，右栏别顶到它下面；超出的条目在栏内滚动 */
+  max-height: calc(100vh - 264px);
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.hud-right::-webkit-scrollbar { display: none; }
 
 .alert-stack {
   position: absolute;
@@ -447,7 +456,10 @@ canvas.scene {
   left: 50%;
   transform: translateX(-50%);
   display: flex;
-  gap: 18px;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 14px;
+  max-width: min(74vw, 900px);
   font-size: 10px;
   letter-spacing: 0.16em;
   color: rgba(140, 190, 215, 0.45);

@@ -37,3 +37,7 @@ docs/qa/
 *.tmp
 *.bak
 *.pid
+
+# ── 空间向量库（LanceDB 落盘目录，编目可随时重建）────────────────
+.spatial-db/
+.lance-test/

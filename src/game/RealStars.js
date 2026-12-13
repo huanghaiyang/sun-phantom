@@ -55,6 +55,7 @@ export class RealStars {
       sizes[i] = clamp(2.3 - (mag + 1.5) * 0.22, 0.4, 2.3)
       if (i % 31 === 0) this.sample.push({ x: v.x, z: v.z, color: c })
       this.list[i] = {
+        kind: 'star',
         id: 'hip' + hip,
         hip,
         name: 'HIP ' + hip,

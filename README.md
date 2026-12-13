@@ -626,3 +626,50 @@ vec3 dp = ndir * (uDetailScale.x * 140.0);   // 云层 180.0
 实测：`docs/r19-map.png`（银河盘 + 螺旋臂 + 选中 HIP 37901 的 TARGET 面板）。
 
 `npm run build` 通过：873.72 kB / gzip 260.43 kB。
+
+## 第 20 轮：开源空间向量库（LanceDB）接管全银河编目
+
+目标不是"给太阳系加个索引"，而是把**银河全部 10002 颗星、56300 个天体**都变成可 ANN 检索的数据，并让深空扫描、HUD、"本系最近天体"全部走库查询。
+
+### 1. 为什么是 LanceDB、为什么拆两张表
+
+- 选型：`@lancedb/lancedb`（Apache-2.0，嵌入式列存 + 向量索引），**跑在 Node 端**，由 Vite 中间件暴露 HTTP 接口，不进浏览器包 —— 十万行编目和原生模块都不该塞进 WebGL 那一侧。
+- 坐标必须拆两套：银河绝对坐标（1e12~1e13 量级）与行星系局地坐标（1e3 量级）差**九个数量级**，塞进同一个 float32 向量会把整个行星系量化成一个点。
+  - `systems`：一颗恒星一行，`vector` = 银河坐标。
+  - `bodies`：行星/卫星/太阳系/黑洞/星云/中继站，`vector` = **相对母恒星的局地位置**，用 `system_id` 做标量过滤。
+- 查询因此是两级：先 ANN 找星系 → 再在该星系内 ANN 找天体。探针验证过"单表多 vector 列"不可行：`createTable` 里第二个数组列会被推断成普通 list，`search(vec,'local')` 静默回落到 `vector` 列（返回的距离是 1e24 量级的绝对距离），所以拆表。
+
+### 2. 落点
+
+- `server/spatial-db.mjs`：`open/table/replaceTable/stats/ingest/nearest/update/facets`；`safeWhere()` 白名单校验 where 子句（只允许 `[\w\s.=<>!()%,+\-:]`，≤400 字，避免把任意 SQL 透传给 LanceDB）。
+- `vite.config.js`：`spatialDb()` 插件，`configureServer` + `configurePreviewServer` 各挂一次 `/api/spatial`，handler 内懒加载原生模块（纯 `vite build` 不触发）。
+- `src/game/SpatialIndex.js`：客户端编目 + 查询 + **无中间件时自动降级为内存线性检索**（接口形状不变）。
+- `Game.js`：`initSpatial / refreshSpatial(1.2s) / systemContext / deepScan`，`N` 键深空扫描，跃迁抵达时回写 `visited`。
+- `Hud.vue`：右栏"深空索引"块（引擎徽标、库缓存、星系/天体计数、查询 ms、分类统计、邻近星系、本系天体、扫描结果）。
+
+### 3. 接口
+
+`GET /api/spatial/stats`、`GET /api/spatial/facets`、`POST /api/spatial/ingest`、`POST /api/spatial/nearest {table,vector,k,where}`、`POST /api/spatial/update`。
+
+库落在 `.spatial-db/`（已 ignore），`meta.json` 记 `signature`：`v${CATALOG_VERSION}:${systems}:${bodies}`。**改生成参数或 schema 必须 bump `CATALOG_VERSION`**，否则命中缓存不会重建。
+
+### 4. 实测
+
+- 编目 350–420 ms（10002 次 `specFor`），一次性入库 6.4–10 s，签名 `v3:10002:56300` 之后都是缓存命中。
+- 分类：`行星 25044 / 卫星 31221 / 太阳系 8 / 黑洞 1 / 星云 24 / 中继站 1 / 恒星 1`。
+- 查询：最近星系 7–29 ms；两级带过滤查询 20–220 ms；黑洞/星云 9–27 ms。
+- 扫描样例：`气态巨行星 → 木星 4.2 AU`、`带环行星 → 土星 10.5 AU`、`冰质 → 天狼 f`、`黑洞 → 人马座 A*`、`星云 → 星云团 1`。
+- 跃迁 `HIP 37901` 后 `visited true`，`/facets` 的 `visited` 跟着 +1（回写生效），HUD 从"太阳系"切成 `HIP 37901` 并列出 b/c 两颗行星。
+
+### 5. 这一轮踩到的坑（都是真 bug）
+
+1. **星表星没有 `kind:'star'`**：`RealStars` 的 1 万条只有 `real:true`，`Galaxy.allStars()` 把它们直接 concat 进池子。于是 `executeJump` 里 `target.kind === 'star'` 判定失败，走到 `WARP_ARRIVE`（1.35 AU）分支——跃迁到恒星时落在 3.87e10 单位外，行星系（几千单位）根本不在视野里，HUD 也就一直显示"太阳系"。修法是给星表条目补 `kind:'star'`，落点回到 5149 单位。
+2. **半成品编目覆盖全量库**：`initSpatial` 在 `hiparcos.json` 到货前就跑过一次，`allStars()` 里只有 22 颗命名星，于是签名 `v3:22:213` 把十万行的库**整个 drop 重建**，之后所有查询（含 facets）都在这个残库里跑。现在客户端等到 `allStars().length >= 1000` 再编目，服务端也加了"systems < 500 拒收"的护栏。
+3. `ice = true` 过滤报 500：`ice` 是 float，LanceDB 拒绝布尔比较，改 `ice > 0.55`；而且卫星 `ice=1` 会被扫出来，`bodyWhere` 得补 `(kind = 'planet' OR kind = 'solar')`。
+4. `refreshSpatial` 一开始拿"最近恒星"当本系，站在太阳系里去查 4 光年外的半人马座α；改用 `systemContext()`，恒星系判据放宽到 6 万单位（行星系半径 2600–11000，抵达点在外圈还更远）。
+5. 查询耗时不能用墙钟：软件渲染下 `performance.now()` 差值被帧阻塞拖成 2.9–4.9 s，改成累加服务端报的 `ms`。
+6. HUD 版面：右栏加块之后顶到右上角黄道投影框，`.hud-right` 改成限高滚动（`calc(100vh - 264px)`），键位提示由一行改两行换行排布。
+
+`npm run build` 通过：890.62 kB / gzip 265.82 kB（LanceDB 全在 Node 端，前端体积只涨了配置层）。
+
+实测图：`docs/r20-hud.png`（深空索引块 / 10,002 星系 · 56,300 天体 · 分类统计）、`r20-scan.png`（按 N 扫描带环行星）、`r20-arrive.png`（跃迁 HIP 37901，右栏切换为该星系 b/c 行星）。

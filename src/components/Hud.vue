@@ -43,6 +43,15 @@ const distLabel = computed(() => {
 
 const velVec = computed(() => props.s.velScreen)
 
+// 局地距离（世界单位 → 公里 / AU）：本系天体不该用光年读数
+const fmtDist = (u) => {
+  if (u === undefined || u === null) return '—'
+  const km = u / 213.333
+  if (km > 5e6) return (km / 1.496e8).toFixed(2) + ' AU'
+  if (km > 1e4) return (km / 1e4).toFixed(1) + ' 万km'
+  return Math.round(km).toLocaleString() + ' km'
+}
+
 const warp = computed(() => props.s.warp || { phase: 'idle', charge: 0, cooldown: 0, target: '', targetHip: '', targetSky: '', targetRealLy: 0, targetLy: 0, range: 535, ready: true })
 
 const warpLabel = computed(() => {
@@ -289,6 +298,48 @@ const warpVeil = computed(() => {
         <span>星域</span>
         <span style="color: #ffd08a">{{ s.sector }}</span>
       </div>
+
+      <!-- 空间向量库：全银河天体编目（LanceDB） -->
+      <div class="gauge" v-if="s.spatial">
+        <div class="gauge-head">
+          <span>
+            深空索引 <b style="color: #9d8cff">{{ s.spatial.engine }}</b>
+            <span v-if="s.spatial.system" style="color: rgba(150,200,225,.6)"> · {{ s.spatial.system }}</span>
+          </span>
+          <span :style="{ color: s.spatial.mode === 'lancedb' ? '#7dffb0' : '#ffb14e' }">
+            {{ s.spatial.mode === 'lancedb' ? (s.spatial.cached ? '缓存' : '已入库') : '离线' }}
+          </span>
+        </div>
+        <div class="warp-sky">
+          星系 {{ (s.spatial.systems || 0).toLocaleString() }} ·
+          天体 {{ (s.spatial.bodies || 0).toLocaleString() }} ·
+          查询 {{ s.spatial.queryMs || 0 }} ms
+        </div>
+        <div class="warp-sky" v-if="s.spatial.facets && s.spatial.facets.counts" style="color: rgba(150,200,225,.6)">
+          行星 {{ s.spatial.facets.counts.planet || 0 }} · 卫星 {{ s.spatial.facets.counts.moon || 0 }} ·
+          太阳系 {{ s.spatial.facets.counts.solar || 0 }} · 黑洞 {{ s.spatial.facets.counts.blackhole || 0 }} ·
+          星云 {{ s.spatial.facets.counts.nebula || 0 }}
+        </div>
+        <div class="warp-sky" v-for="n in (s.spatial.nearest || []).slice(0, 3)" :key="n.id" style="line-height: 1.55">
+          <span :style="{ color: n.color }">◆</span>
+          {{ n.name }} · {{ n.ly.toFixed(1) }} ly · {{ n.planets }} 星
+          <span v-if="n.visited" style="color: #7dffb0"> · 已探访</span>
+        </div>
+        <div class="warp-sky" v-for="b in (s.spatial.localBodies || []).slice(0, 2)" :key="b.name" style="color: rgba(170,215,240,.7)">
+          ↳ {{ b.name }} · {{ fmtDist(b.dist) }}<span v-if="b.radiusKm"> · {{ b.radiusKm.toLocaleString() }} km</span>
+        </div>
+        <div class="warp-sky" v-if="s.spatial.scan" style="color: #b9e8ff">
+          扫描「{{ s.spatial.scan.label }}」{{ s.spatial.scan.ms }} ms
+          <template v-if="s.spatial.scan.target">
+            → {{ s.spatial.scan.target.name }}
+            <span v-if="s.spatial.scan.target.local"> · {{ fmtDist(s.spatial.scan.target.distance) }}</span>
+            <span v-else-if="s.spatial.scan.target.ly"> · {{ s.spatial.scan.target.ly.toFixed(1) }} ly</span>
+          </template>
+        </div>
+        <div class="warp-sky" v-if="s.spatial.viewError" style="color: #ff8a7a">
+          {{ s.spatial.viewError }}
+        </div>
+      </div>
       <div class="gauge-head" style="margin-top: 10px; justify-content: space-between;">
         <span>{{ s.camMode === 'cockpit' ? '驾驶舱视角' : '外部视角' }}</span>
         <span style="color: rgba(150,200,225,.45)">TAB 切换</span>
@@ -308,6 +359,7 @@ const warpVeil = computed(() => {
       <span><b>R</b>采矿</span>
       <span><b>左键</b>开火</span>
       <span><b>M</b>星图</span>
+      <span><b>N</b>深空扫描</span>
       <span><b>X</b>反推</span>
       <span><b>F</b>姿态辅助</span>
       <span><b>TAB</b>视角</span>
